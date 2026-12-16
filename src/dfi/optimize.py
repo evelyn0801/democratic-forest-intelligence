@@ -1,0 +1,773 @@
+"""Multi-Objective Forest Restoration Optimizer (Layers 2 & 4 / Artifact 3).
+
+Formulates forest restoration under finite financial, land, labor, and compute
+constraints WITHOUT collapsing ecological values into a single technocratic
+score:
+- Four distinct, biophysically grounded objectives:
+    B(x) = (B_carbon, B_biodiversity, B_connectivity, B_resilience)
+- Exact Mixed-Integer Linear Programming (SciPy HiGHS) for Scenarios A-E
+  (Carbon-First, Biodiversity-First, Connectivity-First, Resilience-First,
+  Balanced Minimax Compromise) and exact 2D epsilon-constraint Pareto curves.
+- 4-objective NSGA-II (pymoo) exploring the full 4D non-dominated trade-off
+  surface for interactive exploration in Phase 7.
+- Uncertainty propagation from Phase 2 Conformalized Quantile Regression (CQR)
+  producing selection-stability probabilities ("no-regret" vs. contested units).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+from scipy.optimize import Bounds, LinearConstraint, milp
+
+OBJECTIVE_COLS: dict[str, str] = {
+    "carbon": "b_carbon_tco2e",
+    "biodiversity": "b_biodiversity_ha_eq",
+    "connectivity": "b_connectivity_dpc",
+    "resilience": "b_resilience_ha_eq",
+}
+
+OBJECTIVE_LABELS: dict[str, str] = {
+    "carbon": "30-yr Carbon Sequestration (tCO2e)",
+    "biodiversity": "Biodiversity Habitat-Eq (ha)",
+    "connectivity": "Landscape Connectivity Gain (dPC %)",
+    "resilience": "Hydrologic & Climate Resilience (ha-eq)",
+}
+
+# Realistic pathway-differentiated restoration costs (currency/ha), crew labor
+# (person-days/ha), and 30-year carbon realization factors (overridable by users).
+DEFAULT_PATHWAY_ECONOMICS: dict[str, dict[str, float]] = {
+    "assisted_natural_regeneration": {
+        "cost_per_ha": 1800.0,
+        "labor_days_per_ha": 6.0,
+        "carbon_realization_30yr": 0.75,
+    },
+    "degraded_forest_recovery": {
+        "cost_per_ha": 3200.0,
+        "labor_days_per_ha": 12.0,
+        "carbon_realization_30yr": 0.55,
+    },
+    "riparian_buffer_restoration": {
+        "cost_per_ha": 4800.0,
+        "labor_days_per_ha": 16.0,
+        "carbon_realization_30yr": 0.85,
+    },
+    "active_corridor_reconnection": {
+        "cost_per_ha": 6500.0,
+        "labor_days_per_ha": 22.0,
+        "carbon_realization_30yr": 0.90,
+    },
+}
+
+
+@dataclass(frozen=True)
+class ResourceConstraints:
+    """Explicit finite resource limits governing restoration optimization."""
+
+    max_budget: float = 1_000_000.0
+    max_area_ha: float = 300.0
+    max_labor_days: float = 4_500.0
+    min_units: int = 1
+    max_units: int | None = None
+
+
+@dataclass
+class ScenarioSolution:
+    """Result of solving a single restoration priority scenario."""
+
+    scenario_id: str
+    label: str
+    status: str
+    selected_unit_ids: list[int]
+    selected_mask: np.ndarray
+    n_units_selected: int
+    total_area_ha: float
+    total_cost: float
+    total_labor_days: float
+    carbon_tco2e_low: float
+    carbon_tco2e_mid: float
+    carbon_tco2e_high: float
+    biodiversity_ha_eq: float
+    connectivity_dpc: float
+    resilience_ha_eq: float
+    pathway_breakdown: dict[str, int]
+    solve_sec: float
+
+
+def _minmax_scale(arr: np.ndarray) -> np.ndarray:
+    """Robust [0, 1] normalization using 2nd-98th percentiles."""
+    a = np.asarray(arr, dtype=np.float64)
+    finite = a[np.isfinite(a)]
+    if len(finite) == 0:
+        return np.zeros_like(a)
+    lo, hi = float(np.percentile(finite, 2)), float(np.percentile(finite, 98))
+    if hi - lo < 1e-9:
+        return np.full_like(a, 0.5)
+    return np.clip((np.nan_to_num(a, nan=lo) - lo) / (hi - lo), 0.0, 1.0)
+
+
+def build_candidate_optimization_table(
+    units_gdf: gpd.GeoDataFrame,
+    regional_forest_agb_mg_per_ha: float = 110.0,
+    connectivity_col: str = "delta_pc_rel_pct",
+    pathway_economics: dict[str, dict[str, float]] | None = None,
+) -> gpd.GeoDataFrame:
+    """Compute the 4 biophysical objectives, uncertainty bounds, and costs for candidates.
+
+    Filters strictly to ``is_restoration_candidate == True``, ``restorable_area_ha > 0``,
+    and ``sovereignty_excluded == False`` so hard ecological and sovereignty
+    guardrails are never violated by the optimizer.
+    """
+    econ = DEFAULT_PATHWAY_ECONOMICS.copy()
+    if pathway_economics:
+        econ.update(pathway_economics)
+
+    gdf = units_gdf.copy()
+    cand_mask = (
+        gdf["is_restoration_candidate"].fillna(False).to_numpy(dtype=bool)
+        & (gdf["restorable_area_ha"].fillna(0.0).to_numpy(dtype=np.float64) > 0.0)
+    )
+    if "sovereignty_excluded" in gdf.columns:
+        cand_mask &= ~gdf["sovereignty_excluded"].fillna(False).to_numpy(dtype=bool)
+
+    cands = gdf.loc[cand_mask].reset_index(drop=True)
+    if len(cands) == 0:
+        raise ValueError("No eligible restoration candidate units found in units_gdf.")
+
+    area_ha = cands["restorable_area_ha"].to_numpy(dtype=np.float64)
+    pathways = cands["restoration_pathway"].astype(str).tolist()
+
+    # Pathway unit economics
+    cost_per_ha = np.array([econ.get(p, econ["active_corridor_reconnection"])["cost_per_ha"] for p in pathways])
+    labor_per_ha = np.array([econ.get(p, econ["active_corridor_reconnection"])["labor_days_per_ha"] for p in pathways])
+    carb_real = np.array([econ.get(p, econ["active_corridor_reconnection"])["carbon_realization_30yr"] for p in pathways])
+
+    cands["unit_cost"] = np.round(area_ha * cost_per_ha, 2)
+    cands["unit_labor_days"] = np.round(area_ha * labor_per_ha, 2)
+
+    # 1. B_carbon (tonnes CO2e over 30 years) with CQR Low/Mid/High uncertainty bounds
+    # Convert dry biomass (Mg/ha) -> tCO2e/ha via 0.47 (C frac) * (44/12) = 1.7233
+    biome_tco2e_per_ha = float(np.clip(regional_forest_agb_mg_per_ha, 45.0, 240.0)) * 0.47 * (44.0 / 12.0)
+
+    if {"site_potential_hv_db", "site_potential_ci_low_db", "site_potential_ci_high_db", "sar_hv_mean_db"}.issubset(
+        cands.columns
+    ):
+        cur_hv = cands["sar_hv_mean_db"].to_numpy(dtype=np.float64)
+        pot_mid = cands["site_potential_hv_db"].to_numpy(dtype=np.float64)
+        pot_lo = cands["site_potential_ci_low_db"].to_numpy(dtype=np.float64)
+        pot_hi = cands["site_potential_ci_high_db"].to_numpy(dtype=np.float64)
+
+        def_mid = np.maximum(0.5, np.nan_to_num(pot_mid - cur_hv, nan=3.0))
+        def_lo = np.maximum(0.25, np.nan_to_num(pot_lo - cur_hv, nan=1.5))
+        def_hi = np.maximum(def_mid, np.nan_to_num(pot_hi - cur_hv, nan=5.0))
+        # Normalize site deficit relative to 75th percentile so site factor centers near 1.0
+        ref_def = max(float(np.percentile(def_mid, 75)), 1.0)
+        sf_low = np.clip(def_lo / ref_def, 0.25, 1.60)
+        sf_mid = np.clip(def_mid / ref_def, 0.35, 1.60)
+        sf_high = np.clip(def_hi / ref_def, sf_mid, 1.80)
+    else:
+        sf_mid = np.ones(len(cands), dtype=np.float64)
+        sf_low = np.full(len(cands), 0.75, dtype=np.float64)
+        sf_high = np.full(len(cands), 1.25, dtype=np.float64)
+
+    cands["b_carbon_tco2e_low"] = np.round(area_ha * biome_tco2e_per_ha * carb_real * sf_low, 2)
+    cands["b_carbon_tco2e"] = np.round(area_ha * biome_tco2e_per_ha * carb_real * sf_mid, 2)
+    cands["b_carbon_tco2e_high"] = np.round(area_ha * biome_tco2e_per_ha * carb_real * sf_high, 2)
+    cands["carbon_ci_width_tco2e"] = np.round(
+        cands["b_carbon_tco2e_high"] - cands["b_carbon_tco2e_low"], 2
+    )
+
+    # 2. B_biodiversity (biodiversity-weighted habitat-equivalent ha; strictly avoids biased GBIF!)
+    dist_f = cands["mean_dist_to_forest_m"].fillna(300.0).to_numpy(dtype=np.float64)
+    core_buff_score = np.exp(-dist_f / 250.0)
+    dist_prot = cands["dist_to_protected_m"].fillna(5000.0).to_numpy(dtype=np.float64)
+    prot_score = np.exp(-dist_prot / 2000.0)
+    het_score = 0.5 * _minmax_scale(cands["tri_mean_m"].to_numpy()) + 0.5 * _minmax_scale(
+        cands["shannon_lc_diversity"].to_numpy()
+    )
+    low_disturb = np.clip(1.0 - cands["built_frac"].fillna(0.0).to_numpy(dtype=np.float64), 0.0, 1.0)
+    dist_road = cands["dist_to_road_m"].fillna(200.0).to_numpy(dtype=np.float64)
+    road_quiet = _minmax_scale(np.log1p(np.maximum(dist_road, 0.0)))
+
+    bio_quality = (
+        0.30 * core_buff_score
+        + 0.25 * prot_score
+        + 0.25 * het_score
+        + 0.10 * low_disturb
+        + 0.10 * road_quiet
+    )
+    cands["bio_quality_score"] = np.round(bio_quality, 4)
+    cands["b_biodiversity_ha_eq"] = np.round(area_ha * bio_quality, 4)
+
+    # 3. B_connectivity (exact Phase 1 graph-theoretic marginal delta_PC %)
+    conn_col_use = connectivity_col if connectivity_col in cands.columns else "delta_pc_rel_pct"
+    conn_vals = np.maximum(0.0, cands[conn_col_use].fillna(0.0).to_numpy(dtype=np.float64))
+    cands["b_connectivity_dpc"] = np.round(conn_vals, 6)
+
+    # 4. B_resilience (hydrologic/riparian buffering + disturbance repair + native seed resilience)
+    dist_w = cands["dist_to_waterway_m"].fillna(1500.0).to_numpy(dtype=np.float64)
+    riparian_score = np.exp(-dist_w / 250.0)
+    twi_score = _minmax_scale(cands["twi_mean"].to_numpy())
+    disturb_repair = np.clip(
+        cands["disturbed_pixel_frac"].fillna(0.0).to_numpy(dtype=np.float64) * 2.5
+        + np.maximum(0.0, cands["dnbr_mean"].fillna(0.0).to_numpy(dtype=np.float64)) * 3.0,
+        0.0,
+        1.0,
+    )
+    seed_resilience = np.exp(-dist_f / 200.0)
+
+    res_quality = (
+        0.35 * riparian_score
+        + 0.25 * twi_score
+        + 0.25 * disturb_repair
+        + 0.15 * seed_resilience
+    )
+    cands["resilience_quality_score"] = np.round(res_quality, 4)
+    cands["b_resilience_ha_eq"] = np.round(area_ha * res_quality, 4)
+
+    return cands
+
+
+def _build_base_milp_constraints(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+) -> list[LinearConstraint]:
+    """Assemble budget, area, labor, and cardinality MILP constraints."""
+    n = len(cands)
+    costs = cands["unit_cost"].to_numpy(dtype=np.float64)
+    areas = cands["restorable_area_ha"].to_numpy(dtype=np.float64)
+    labors = cands["unit_labor_days"].to_numpy(dtype=np.float64)
+    ones = np.ones(n, dtype=np.float64)
+
+    a_rows = [costs, areas, labors, ones]
+    lb = [-np.inf, -np.inf, -np.inf, float(constraints.min_units)]
+    ub = [
+        float(constraints.max_budget),
+        float(constraints.max_area_ha),
+        float(constraints.max_labor_days),
+        float(constraints.max_units) if constraints.max_units is not None else float(n),
+    ]
+    return [LinearConstraint(np.vstack(a_rows), lb=np.array(lb), ub=np.array(ub))]
+
+
+def _summarize_solution(
+    scenario_id: str,
+    label: str,
+    status: str,
+    x_bin: np.ndarray,
+    cands: gpd.GeoDataFrame,
+    solve_sec: float,
+) -> ScenarioSolution:
+    mask = x_bin.astype(bool)
+    sel = cands.loc[mask]
+    return ScenarioSolution(
+        scenario_id=scenario_id,
+        label=label,
+        status=status,
+        selected_unit_ids=[int(u) for u in sel["unit_id"].tolist()],
+        selected_mask=mask,
+        n_units_selected=int(mask.sum()),
+        total_area_ha=round(float(sel["restorable_area_ha"].sum()), 2),
+        total_cost=round(float(sel["unit_cost"].sum()), 2),
+        total_labor_days=round(float(sel["unit_labor_days"].sum()), 1),
+        carbon_tco2e_low=round(float(sel["b_carbon_tco2e_low"].sum()), 1),
+        carbon_tco2e_mid=round(float(sel["b_carbon_tco2e"].sum()), 1),
+        carbon_tco2e_high=round(float(sel["b_carbon_tco2e_high"].sum()), 1),
+        biodiversity_ha_eq=round(float(sel["b_biodiversity_ha_eq"].sum()), 2),
+        connectivity_dpc=round(float(sel["b_connectivity_dpc"].sum()), 4),
+        resilience_ha_eq=round(float(sel["b_resilience_ha_eq"].sum()), 2),
+        pathway_breakdown=sel["restoration_pathway"].value_counts().to_dict(),
+        solve_sec=round(solve_sec, 4),
+    )
+
+
+def solve_weighted_milp_scenario(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+    weights: dict[str, float],
+    scenario_id: str = "custom",
+    label: str = "Custom Priority",
+    extra_lower_bounds: dict[str, float] | None = None,
+    carbon_override: np.ndarray | None = None,
+) -> ScenarioSolution:
+    """Solve exact binary MILP maximizing normalized weighted ecological objectives."""
+    n = len(cands)
+    obj_arrays = {
+        "carbon": carbon_override if carbon_override is not None else cands[OBJECTIVE_COLS["carbon"]].to_numpy(dtype=np.float64),
+        "biodiversity": cands[OBJECTIVE_COLS["biodiversity"]].to_numpy(dtype=np.float64),
+        "connectivity": cands[OBJECTIVE_COLS["connectivity"]].to_numpy(dtype=np.float64),
+        "resilience": cands[OBJECTIVE_COLS["resilience"]].to_numpy(dtype=np.float64),
+    }
+
+    # Normalize each objective by its positive sum so priority weights are scale-free
+    score = np.zeros(n, dtype=np.float64)
+    for key, w in weights.items():
+        if w == 0.0:
+            continue
+        arr = obj_arrays[key]
+        denom = float(np.sum(np.maximum(arr, 0.0)))
+        if denom > 0:
+            score += float(w) * (arr / denom)
+
+    lc_list = _build_base_milp_constraints(cands, constraints)
+    if extra_lower_bounds:
+        for obj_key, min_val in extra_lower_bounds.items():
+            lc_list.append(LinearConstraint(obj_arrays[obj_key].reshape(1, -1), lb=[float(min_val)], ub=[np.inf]))
+
+    t0 = time.perf_counter()
+    res = milp(
+        c=-score,  # scipy milp minimizes
+        integrality=np.ones(n, dtype=np.int8),
+        bounds=Bounds(lb=np.zeros(n), ub=np.ones(n)),
+        constraints=lc_list,
+        options={"mip_rel_gap": 0.005, "time_limit": 5.0},
+    )
+    solve_sec = time.perf_counter() - t0
+
+    if res.x is None or (not res.success and res.status not in (0, 1)):
+        return _summarize_solution(
+            scenario_id, label, f"infeasible ({res.message})", np.zeros(n, dtype=bool), cands, solve_sec
+        )
+    x_bin = np.rint(res.x).astype(bool)
+    return _summarize_solution(scenario_id, label, "optimal", x_bin, cands, solve_sec)
+
+
+def solve_minimax_balanced_scenario(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+    anchor_maxima: dict[str, float],
+    scenario_id: str = "scenario_e_balanced",
+    label: str = "Scenario E — Balanced Multi-Objective (Minimax Chebyshev)",
+) -> ScenarioSolution:
+    """Solve exact Chebyshev Minimax Compromise MILP minimizing worst-case regret.
+
+    Introduces one continuous auxiliary variable ``t >= 0`` representing the
+    maximum fractional shortfall ``1 - B_k(x) / B_k*`` across all 4 objectives,
+    minimizing ``t - 1e-4 * sum_k (B_k(x) / B_k*)`` (augmented Chebyshev ensures
+    strict Pareto efficiency even when multiple portfolios tie on worst regret!).
+    """
+    n = len(cands)
+    keys = ["carbon", "biodiversity", "connectivity", "resilience"]
+    obj_mats = [cands[OBJECTIVE_COLS[k]].to_numpy(dtype=np.float64) for k in keys]
+    maxima = [max(float(anchor_maxima.get(k, 1.0)), 1e-9) for k in keys]
+
+    # Decision vector z = [x_0, ..., x_{n-1}, t] of length n + 1
+    c_vec = np.zeros(n + 1, dtype=np.float64)
+    c_vec[-1] = 1.0  # minimize worst-case regret t
+    for arr, m_val in zip(obj_mats, maxima):
+        c_vec[:n] -= 1e-4 * (arr / m_val)  # augmented Chebyshev tie-breaker
+
+    integrality = np.ones(n + 1, dtype=np.int8)
+    integrality[-1] = 0  # t is continuous
+    lb_var = np.zeros(n + 1, dtype=np.float64)
+    ub_var = np.ones(n + 1, dtype=np.float64)
+    ub_var[-1] = 1.0
+
+    # Resource constraints padded with 0 for variable t
+    costs = cands["unit_cost"].to_numpy(dtype=np.float64)
+    areas = cands["restorable_area_ha"].to_numpy(dtype=np.float64)
+    labors = cands["unit_labor_days"].to_numpy(dtype=np.float64)
+
+    rows = [
+        np.append(costs, 0.0),
+        np.append(areas, 0.0),
+        np.append(labors, 0.0),
+        np.append(np.ones(n), 0.0),
+    ]
+    l_b = [-np.inf, -np.inf, -np.inf, float(constraints.min_units)]
+    u_b = [
+        float(constraints.max_budget),
+        float(constraints.max_area_ha),
+        float(constraints.max_labor_days),
+        float(constraints.max_units) if constraints.max_units is not None else float(n),
+    ]
+
+    # Chebyshev regret constraints: (B_k(x) / B_k*) + t >= 1.0 for each k
+    for arr, m_val in zip(obj_mats, maxima):
+        rows.append(np.append(arr / m_val, 1.0))
+        l_b.append(1.0)
+        u_b.append(np.inf)
+
+    t0 = time.perf_counter()
+    res = milp(
+        c=c_vec,
+        integrality=integrality,
+        bounds=Bounds(lb=lb_var, ub=ub_var),
+        constraints=LinearConstraint(np.vstack(rows), lb=np.array(l_b), ub=np.array(u_b)),
+        options={"mip_rel_gap": 0.005, "time_limit": 8.0},
+    )
+    solve_sec = time.perf_counter() - t0
+
+    if res.x is None or (not res.success and res.status not in (0, 1)):
+        return _summarize_solution(
+            scenario_id, label, f"infeasible ({res.message})", np.zeros(n, dtype=bool), cands, solve_sec
+        )
+    x_bin = np.rint(res.x[:n]).astype(bool)
+    return _summarize_solution(scenario_id, label, "optimal", x_bin, cands, solve_sec)
+
+
+def run_scenarios_a_through_e(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+) -> tuple[dict[str, ScenarioSolution], pd.DataFrame, pd.DataFrame]:
+    """Solve canonical Scenarios A-E and compute spatial Jaccard conflict matrix."""
+    # Small lexicographic tie-breaker (1e-4) keeps anchor solutions Pareto-efficient
+    sol_a = solve_weighted_milp_scenario(
+        cands, constraints,
+        {"carbon": 1.0, "biodiversity": 1e-4, "connectivity": 1e-4, "resilience": 1e-4},
+        scenario_id="scenario_a_carbon",
+        label="Scenario A — Carbon-First",
+    )
+    sol_b = solve_weighted_milp_scenario(
+        cands, constraints,
+        {"carbon": 1e-4, "biodiversity": 1.0, "connectivity": 1e-4, "resilience": 1e-4},
+        scenario_id="scenario_b_biodiversity",
+        label="Scenario B — Biodiversity-First",
+    )
+    sol_c = solve_weighted_milp_scenario(
+        cands, constraints,
+        {"carbon": 1e-4, "biodiversity": 1e-4, "connectivity": 1.0, "resilience": 1e-4},
+        scenario_id="scenario_c_connectivity",
+        label="Scenario C — Connectivity-First",
+    )
+    sol_d = solve_weighted_milp_scenario(
+        cands, constraints,
+        {"carbon": 1e-4, "biodiversity": 1e-4, "connectivity": 1e-4, "resilience": 1.0},
+        scenario_id="scenario_d_resilience",
+        label="Scenario D — Resilience-First",
+    )
+
+    anchor_maxima = {
+        "carbon": sol_a.carbon_tco2e_mid,
+        "biodiversity": sol_b.biodiversity_ha_eq,
+        "connectivity": sol_c.connectivity_dpc,
+        "resilience": sol_d.resilience_ha_eq,
+    }
+    sol_e = solve_minimax_balanced_scenario(cands, constraints, anchor_maxima=anchor_maxima)
+
+    solutions = {
+        "scenario_a_carbon": sol_a,
+        "scenario_b_biodiversity": sol_b,
+        "scenario_c_connectivity": sol_c,
+        "scenario_d_resilience": sol_d,
+        "scenario_e_balanced": sol_e,
+    }
+
+    rows = []
+    for s in solutions.values():
+        rows.append(
+            {
+                "scenario_id": s.scenario_id,
+                "label": s.label,
+                "status": s.status,
+                "n_units": s.n_units_selected,
+                "area_ha": s.total_area_ha,
+                "cost": s.total_cost,
+                "labor_days": s.total_labor_days,
+                "carbon_tco2e_low": s.carbon_tco2e_low,
+                "carbon_tco2e_mid": s.carbon_tco2e_mid,
+                "carbon_tco2e_high": s.carbon_tco2e_high,
+                "carbon_pct_of_max": round(100.0 * s.carbon_tco2e_mid / max(anchor_maxima["carbon"], 1e-9), 1),
+                "biodiversity_ha_eq": s.biodiversity_ha_eq,
+                "biodiversity_pct_of_max": round(100.0 * s.biodiversity_ha_eq / max(anchor_maxima["biodiversity"], 1e-9), 1),
+                "connectivity_dpc": s.connectivity_dpc,
+                "connectivity_pct_of_max": round(100.0 * s.connectivity_dpc / max(anchor_maxima["connectivity"], 1e-9), 1),
+                "resilience_ha_eq": s.resilience_ha_eq,
+                "resilience_pct_of_max": round(100.0 * s.resilience_ha_eq / max(anchor_maxima["resilience"], 1e-9), 1),
+                "solve_sec": s.solve_sec,
+            }
+        )
+    summary_df = pd.DataFrame(rows)
+
+    # Spatial Jaccard Overlap Matrix: |S_i ∩ S_j| / |S_i ∪ S_j|
+    s_keys = list(solutions.keys())
+    jmat = np.ones((len(s_keys), len(s_keys)), dtype=np.float64)
+    for i, ki in enumerate(s_keys):
+        mi = solutions[ki].selected_mask
+        for j, kj in enumerate(s_keys):
+            mj = solutions[kj].selected_mask
+            union = int(np.logical_or(mi, mj).sum())
+            inter = int(np.logical_and(mi, mj).sum())
+            jmat[i, j] = round(inter / union, 3) if union > 0 else 0.0
+    jaccard_df = pd.DataFrame(jmat, index=s_keys, columns=s_keys)
+    return solutions, summary_df, jaccard_df
+
+
+def compute_epsilon_constraint_frontier(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+    primary_obj: str = "carbon",
+    secondary_obj: str = "biodiversity",
+    n_points: int = 12,
+) -> pd.DataFrame:
+    """Trace an exact 2D Pareto frontier via the epsilon-constraint MILP method.
+
+    Unlike weighted sums, the epsilon-constraint method discovers every
+    non-dominated point even on non-convex discrete integer frontiers.
+    """
+    sol_prim = solve_weighted_milp_scenario(
+        cands, constraints, {primary_obj: 1.0, secondary_obj: 1e-4}, scenario_id="anchor_p"
+    )
+    sol_sec = solve_weighted_milp_scenario(
+        cands, constraints, {secondary_obj: 1.0, primary_obj: 1e-4}, scenario_id="anchor_s"
+    )
+
+    def _get_val(sol: ScenarioSolution, key: str) -> float:
+        return {
+            "carbon": sol.carbon_tco2e_mid,
+            "biodiversity": sol.biodiversity_ha_eq,
+            "connectivity": sol.connectivity_dpc,
+            "resilience": sol.resilience_ha_eq,
+        }[key]
+
+    sec_lo = _get_val(sol_prim, secondary_obj)
+    sec_hi = _get_val(sol_sec, secondary_obj)
+    eps_grid = np.linspace(sec_lo, sec_hi * 0.999, max(3, n_points))
+
+    rows = []
+    for idx, eps in enumerate(eps_grid):
+        sol = solve_weighted_milp_scenario(
+            cands,
+            constraints,
+            {primary_obj: 1.0, secondary_obj: 1e-4},
+            scenario_id=f"eps_{idx}",
+            extra_lower_bounds={secondary_obj: float(eps)},
+        )
+        if sol.status != "optimal":
+            continue
+        rows.append(
+            {
+                "step": idx,
+                "epsilon_min_secondary": round(float(eps), 4),
+                primary_obj: _get_val(sol, primary_obj),
+                secondary_obj: _get_val(sol, secondary_obj),
+                "carbon_tco2e_low": sol.carbon_tco2e_low,
+                "carbon_tco2e_mid": sol.carbon_tco2e_mid,
+                "carbon_tco2e_high": sol.carbon_tco2e_high,
+                "biodiversity_ha_eq": sol.biodiversity_ha_eq,
+                "connectivity_dpc": sol.connectivity_dpc,
+                "resilience_ha_eq": sol.resilience_ha_eq,
+                "area_ha": sol.total_area_ha,
+                "cost": sol.total_cost,
+                "labor_days": sol.total_labor_days,
+                "n_units": sol.n_units_selected,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def compute_nsga2_4obj_frontier(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+    pop_size: int = 80,
+    n_gen: int = 60,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Explore the 4D non-dominated Pareto surface with NSGA-II (pymoo).
+
+    Seeds the initial population with heuristic priority-sorted feasible
+    portfolios so NSGA-II converges rapidly and cleanly even over 800+ binary
+    decision variables in free Colab runtimes.
+    """
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.core.problem import Problem
+    from pymoo.operators.crossover.ux import UniformCrossover
+    from pymoo.operators.mutation.bitflip import BitflipMutation
+    from pymoo.optimize import minimize
+
+    n = len(cands)
+    costs = cands["unit_cost"].to_numpy(dtype=np.float64)
+    areas = cands["restorable_area_ha"].to_numpy(dtype=np.float64)
+    labors = cands["unit_labor_days"].to_numpy(dtype=np.float64)
+    b_carb = cands["b_carbon_tco2e"].to_numpy(dtype=np.float64)
+    b_bio = cands["b_biodiversity_ha_eq"].to_numpy(dtype=np.float64)
+    b_conn = cands["b_connectivity_dpc"].to_numpy(dtype=np.float64)
+    b_res = cands["b_resilience_ha_eq"].to_numpy(dtype=np.float64)
+
+    obj_norm = np.vstack(
+        [
+            b_carb / max(b_carb.sum(), 1e-9),
+            b_bio / max(b_bio.sum(), 1e-9),
+            b_conn / max(b_conn.sum(), 1e-9),
+            b_res / max(b_res.sum(), 1e-9),
+        ]
+    )
+
+    # Smart feasible seeding via random simplex weights + greedy knapsack fill
+    rng = np.random.default_rng(seed)
+    init_pop = np.zeros((pop_size, n), dtype=bool)
+    for p_idx in range(pop_size):
+        w = rng.dirichlet(np.ones(4))
+        score_per_cost = (w @ obj_norm) / np.maximum(costs, 1.0)
+        order = np.argsort(-score_per_cost)
+        c_tot = a_tot = l_tot = 0.0
+        target_fill = rng.uniform(0.65, 1.0)
+        for u in order:
+            if (
+                c_tot + costs[u] <= constraints.max_budget * target_fill
+                and a_tot + areas[u] <= constraints.max_area_ha * target_fill
+                and l_tot + labors[u] <= constraints.max_labor_days * target_fill
+            ):
+                init_pop[p_idx, u] = True
+                c_tot += costs[u]
+                a_tot += areas[u]
+                l_tot += labors[u]
+
+    class _ForestRestorationProblem(Problem):
+        def __init__(self) -> None:
+            super().__init__(n_var=n, n_obj=4, n_ieq_constr=3, xl=0, xu=1, vtype=bool)
+
+        def _evaluate(self, x: np.ndarray, out: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+            xb = x.astype(np.float64)
+            # pymoo minimizes objectives -> negate ecological benefits
+            out["F"] = np.column_stack(
+                [-(xb @ b_carb), -(xb @ b_bio), -(xb @ b_conn), -(xb @ b_res)]
+            )
+            # Constraints g(x) <= 0
+            out["G"] = np.column_stack(
+                [
+                    (xb @ costs) - constraints.max_budget,
+                    (xb @ areas) - constraints.max_area_ha,
+                    (xb @ labors) - constraints.max_labor_days,
+                ]
+            )
+
+    algo = NSGA2(
+        pop_size=pop_size,
+        sampling=init_pop,
+        crossover=UniformCrossover(prob=0.8),
+        mutation=BitflipMutation(prob=min(2.0 / max(n, 1), 0.05)),
+        eliminate_duplicates=True,
+    )
+    res = minimize(_ForestRestorationProblem(), algo, ("n_gen", n_gen), seed=seed, verbose=False)
+
+    X_opt = res.X
+    if X_opt is None or len(X_opt) == 0:
+        return pd.DataFrame(), np.zeros((0, n), dtype=bool)
+    if X_opt.ndim == 1:
+        X_opt = X_opt.reshape(1, -1)
+    X_bin = X_opt.astype(bool)
+
+    # Filter strictly feasible rows just in case
+    feas = (
+        (X_bin @ costs <= constraints.max_budget + 1e-6)
+        & (X_bin @ areas <= constraints.max_area_ha + 1e-6)
+        & (X_bin @ labors <= constraints.max_labor_days + 1e-6)
+    )
+    X_bin = X_bin[feas]
+    rows = []
+    for k, mask in enumerate(X_bin):
+        sol = _summarize_solution(f"nsga2_{k}", f"Pareto Portfolio #{k+1}", "non_dominated", mask, cands, 0.0)
+        rows.append(
+            {
+                "portfolio_id": k,
+                "n_units": sol.n_units_selected,
+                "area_ha": sol.total_area_ha,
+                "cost": sol.total_cost,
+                "labor_days": sol.total_labor_days,
+                "carbon_tco2e_low": sol.carbon_tco2e_low,
+                "carbon_tco2e_mid": sol.carbon_tco2e_mid,
+                "carbon_tco2e_high": sol.carbon_tco2e_high,
+                "biodiversity_ha_eq": sol.biodiversity_ha_eq,
+                "connectivity_dpc": sol.connectivity_dpc,
+                "resilience_ha_eq": sol.resilience_ha_eq,
+            }
+        )
+    return pd.DataFrame(rows), X_bin
+
+
+def evaluate_uncertainty_robustness(
+    cands: gpd.GeoDataFrame,
+    constraints: ResourceConstraints,
+    weights: dict[str, float] | None = None,
+    n_draws: int = 30,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Propagate Phase 2 CQR carbon uncertainty into restoration unit selection stability.
+
+    Draws ``n_draws`` realizations of unit-level carbon sequestration uniformly
+    inside each unit's 90% CQR interval ``[b_carbon_tco2e_low, b_carbon_tco2e_high]``
+    and solves the exact MILP each time. Units with ``selection_prob >= 0.80``
+    are robust "no-regret" sites; intermediate probabilities expose decision risk.
+    """
+    w = weights or {"carbon": 0.25, "biodiversity": 0.25, "connectivity": 0.25, "resilience": 0.25}
+    rng = np.random.default_rng(seed)
+    lo = cands["b_carbon_tco2e_low"].to_numpy(dtype=np.float64)
+    hi = cands["b_carbon_tco2e_high"].to_numpy(dtype=np.float64)
+
+    counts = np.zeros(len(cands), dtype=np.int32)
+    for d in range(n_draws):
+        carb_draw = rng.uniform(lo, hi)
+        sol = solve_weighted_milp_scenario(
+            cands, constraints, weights=w, scenario_id=f"mc_{d}", carbon_override=carb_draw
+        )
+        counts += sol.selected_mask.astype(np.int32)
+
+    probs = counts / float(max(n_draws, 1))
+    tier = np.where(
+        probs >= 0.80,
+        "robust_no_regret",
+        np.where(probs >= 0.20, "uncertain_sensitive", "rarely_selected"),
+    )
+    return pd.DataFrame(
+        {
+            "unit_id": cands["unit_id"].to_numpy(),
+            "selection_prob_uq": np.round(probs, 3),
+            "robustness_tier": tier,
+        }
+    )
+
+
+def save_optimization_artifacts(
+    study_id: str,
+    cands_enriched: gpd.GeoDataFrame,
+    scenarios_df: pd.DataFrame,
+    jaccard_df: pd.DataFrame,
+    pareto_2d_df: pd.DataFrame,
+    nsga2_df: pd.DataFrame,
+    nsga2_masks: np.ndarray,
+    constraints: ResourceConstraints,
+    summary_payload: dict[str, Any],
+    output_dir: str | Path,
+) -> dict[str, Path]:
+    """Persist Phase 5 Pareto portfolios, Scenario A-E maps, and robustness outputs."""
+    out_dir = Path(output_dir) / study_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cands_path = out_dir / "optimization_candidates.parquet"
+    scen_path = out_dir / "scenarios_a_to_e.csv"
+    jacc_path = out_dir / "scenario_jaccard_overlap.csv"
+    p2d_path = out_dir / "pareto_2d_epsilon.csv"
+    nsga_path = out_dir / "pareto_4d_nsga2.csv"
+    masks_path = out_dir / "pareto_4d_nsga2_masks.npz"
+    summary_path = out_dir / "restoration_optimizer_summary.json"
+
+    cands_enriched.to_parquet(cands_path)
+    scenarios_df.to_csv(scen_path, index=False)
+    jaccard_df.to_csv(jacc_path)
+    pareto_2d_df.to_csv(p2d_path, index=False)
+    nsga2_df.to_csv(nsga_path, index=False)
+    np.savez_compressed(
+        masks_path,
+        unit_ids=cands_enriched["unit_id"].to_numpy(),
+        masks=nsga2_masks.astype(np.uint8),
+    )
+    payload = {"constraints": asdict(constraints), **summary_payload}
+    summary_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+    return {
+        "candidates": cands_path,
+        "scenarios": scen_path,
+        "jaccard": jacc_path,
+        "pareto_2d": p2d_path,
+        "pareto_4d": nsga_path,
+        "pareto_4d_masks": masks_path,
+        "summary": summary_path,
+    }

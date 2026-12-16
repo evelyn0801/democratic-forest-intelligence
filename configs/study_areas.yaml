@@ -1,0 +1,107 @@
+# Universal Study Area Presets for Democratic Forest Intelligence (dfi)
+# End users can select any preset by ID or define a custom YAML / StudyAreaConfig
+# with any WGS84 bounding box [west, south, east, north] anywhere on Earth.
+
+presets:
+  ottawa_gatineau_corridor:
+    name: "Ottawa–Gatineau Mixedwood & Wetland Corridor (Canada)"
+    # ~18 km x 18 km spanning Gatineau Park foothills, Ottawa River,
+    # South March Highlands / Carp Hills, and peri-urban/agricultural matrix.
+    bbox: [-76.04, 45.34, -75.82, 45.50]
+    biome: "Temperate Broadleaf & Mixed Forest (Great Lakes–St. Lawrence)"
+    hemisphere: "north"
+    growing_season_months: [6, 8]
+    baseline_year: 2020
+    recent_year: 2023
+    grid_cell_size_m: 250
+    max_cloud_cover_pct: 15
+    excluded_worldcover_classes: [50, 70, 80, 90, 95, 100]
+    protect_native_grasslands: true
+    allow_cropland_restoration: false
+    compute_region: "CA-ON"
+    reference_disturbance_note: >-
+      Includes the May 2022 Ottawa–Gatineau derecho windstorm, ongoing Emerald
+      Ash Borer mortality, 2023 wildfire-smoke/drought stress, and intact
+      wetland/alvar ecosystems (Carp Hills) that must be excluded from tree planting.
+    territorial_context: >-
+      Unceded, unsurrendered territory of the Algonquin Anishinaabe Nation.
+      Any real-world land stewardship or restoration decision in this corridor
+      must follow Algonquin governance, free prior and informed consent (FPIC),
+      and First Nations OCAP(R) data sovereignty principles.
+
+  waterloo_grand_river:
+    name: "Waterloo–Grand River Carolinian Fragmented Corridor (Canada)"
+    # ~18 km x 16 km across Waterloo–Kitchener–Cambridge–Grand River wetlands
+    # and Carolinian/Mixedwood woodland fragments.
+    bbox: [-80.56, 43.36, -80.34, 43.50]
+    biome: "Temperate Broadleaf & Mixed Forest (Carolinian–Mixedwood Transition)"
+    hemisphere: "north"
+    growing_season_months: [6, 8]
+    baseline_year: 2020
+    recent_year: 2023
+    grid_cell_size_m: 250
+    max_cloud_cover_pct: 15
+    excluded_worldcover_classes: [50, 70, 80, 90, 95, 100]
+    protect_native_grasslands: true
+    allow_cropland_restoration: false
+    compute_region: "CA-ON"
+    reference_disturbance_note: >-
+      Highly fragmented agricultural-urban matrix along the Grand River
+      watershed with regionally significant Carolinian forest patches,
+      groundwater-recharge headwaters, and wetland complexes.
+    territorial_context: >-
+      Located on the Haldimand Tract (1784), land promised to the Six Nations
+      of the Grand River, and traditional territory of the Neutral, Anishinaabeg,
+      and Haudenosaunee peoples. Engage Six Nations and Mississaugas of the
+      Credit governance frameworks directly rather than modeling land neutrally.
+
+  cascadia_mckenzie_fire:
+    name: "Cascadia McKenzie River Post-Fire Recovery Corridor (Oregon, USA)"
+    # ~18 km x 16 km intersecting the 2020 Holiday Farm Fire perimeter and
+    # surrounding Douglas-fir / Western Hemlock conifer watersheds.
+    bbox: [-122.62, 44.08, -122.40, 44.22]
+    biome: "Temperate Coniferous Forest (Pacific Northwest)"
+    hemisphere: "north"
+    growing_season_months: [7, 9]
+    baseline_year: 2019
+    recent_year: 2023
+    grid_cell_size_m: 250
+    max_cloud_cover_pct: 15
+    excluded_worldcover_classes: [50, 70, 80, 90, 95, 100]
+    protect_native_grasslands: false
+    allow_cropland_restoration: false
+    compute_region: "US-NW"
+    reference_disturbance_note: >-
+      Strong post-wildfire disturbance and natural regeneration gradient
+      following the September 2020 Holiday Farm Fire; ideal benchmark for
+      Sentinel-2 dNBR severity and recovery trajectory modeling.
+    territorial_context: >-
+      Homelands of the Kalapuya and Molalla peoples (Confederated Tribes of
+      Grand Ronde and Confederated Tribes of Siletz Indians). Respect tribal
+      treaty rights, cultural fire stewardship, and CARE data principles.
+
+  atlantic_forest_serra_do_mar:
+    name: "Atlantic Forest Serra do Mar Fragmentation Corridor (Brazil)"
+    # ~18 km x 16 km across coastal/montane Mata Atlantica fragments,
+    # pasture matrix, and riparian valleys (Southern Hemisphere testbed).
+    bbox: [-45.42, -23.42, -45.20, -23.28]
+    biome: "Tropical & Subtropical Moist Broadleaf Forest (Mata Atlantica)"
+    hemisphere: "south"
+    growing_season_months: [1, 3]
+    baseline_year: 2020
+    recent_year: 2023
+    grid_cell_size_m: 250
+    max_cloud_cover_pct: 25
+    excluded_worldcover_classes: [50, 70, 80, 90, 95, 100]
+    protect_native_grasslands: false
+    allow_cropland_restoration: true
+    compute_region: "BR"
+    reference_disturbance_note: >-
+      Biodiversity-rich tropical/subtropical forest mosaic with steep
+      topographic gradients, frequent cloud cover (highlighting ALOS PALSAR
+      L-band radar value), and degraded pastureland eligible for ecological
+      corridor reconnection.
+    territorial_context: >-
+      Traditional territories of Guarani, Tupinamba, and Caiçara communities.
+      Ensure community consent, agroecological livelihood compatibility, and
+      alignment with Brazilian Forest Code / local watershed committees.

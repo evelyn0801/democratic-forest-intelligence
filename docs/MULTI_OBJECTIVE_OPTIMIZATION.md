@@ -1,0 +1,28 @@
+# Multi-Objective Forest Restoration Optimization (Artifact 3)
+
+This document specifies the Phase 5 optimization framework in `src/dfi/optimize.py` and `notebooks/05_multi_objective_restoration_optimizer.ipynb`.
+
+## 1. Decision Variables & Hard Ecological Guardrails
+
+Let $x_i \in \{0, 1\}$ denote the binary restoration decision for eligible planning unit $i \in \mathcal{U}_{\text{cand}}$ with restorable area $a_i > 0$ (ha). Units classified as wetlands, mangroves, water, built-up cores, intact core forest, policy-gated land, or sovereign consent masks are strictly excluded before optimization.
+
+## 2. Four Non-Collapsed Biophysical Objectives
+
+$$B(x) = \left(B_{\text{carbon}}(x),\; B_{\text{biodiversity}}(x),\; B_{\text{connectivity}}(x),\; B_{\text{resilience}}(x)\right)$$
+
+1. **$B_{\text{carbon}}(x)$ (30-year net $\text{tCO}_2\text{e}$):** Combines biome biomass density (Chloris prior) with Phase 2's abiotic site-potential structural deficit and pathway realization factors, carrying Phase 2's 90% CQR intervals `[low, mid, high]` directly through optimization.
+2. **$B_{\text{biodiversity}}(x)$ (habitat-equivalent ha):** Combines core-forest buffering, protected-area proximity, topographic ruggedness (TRI), land-cover Shannon diversity, and low road/urban pressure — strictly avoiding raw observer-biased GBIF counts.
+3. **$B_{\text{connectivity}}(x)$ ($\sum \Delta PC\%$):** Uses Phase 1's exact graph-theoretic resistance-surface marginal connectivity gain across selectable wildlife dispersal guilds (300 m, 1000 m, 3000 m).
+4. **$B_{\text{resilience}}(x)$ (resilience-weighted ha):** Combines riparian waterway buffering, D8 Topographic Wetness Index (TWI), Sentinel-2 disturbance repair ($\Delta\text{NBR}$), and Assisted Natural Regeneration seed-source proximity.
+
+## 3. Finite Physical & Socioeconomic Constraints
+
+$$\sum_i c_i x_i \le C_{\max}, \qquad \sum_i a_i x_i \le L_{\max}, \qquad \sum_i \ell_i x_i \le \text{Labor}_{\max}$$
+
+Unit costs $c_i$ and crew labor $\ell_i$ vary realistically by intervention pathway (`assisted_natural_regeneration`, `degraded_forest_recovery`, `riparian_buffer_restoration`, `active_corridor_reconnection`).
+
+## 4. Solvers & Robustness Audits
+
+- **Exact HiGHS MILP (`scipy.optimize.milp`):** Solves extreme anchor Scenarios A–D, an exact **Augmented Chebyshev Minimax** compromise (Scenario E), and exact 2D **$\epsilon$-constraint** Pareto curves (capturing non-convex discrete portfolios missed by weighted sums).
+- **4-Objective NSGA-II (`pymoo`):** Simultaneously traces the 4D non-dominated trade-off cloud for interactive deliberation in Phase 7.
+- **Monte Carlo CQR Robustness & Cross-Scenario Consensus:** Identifies "no-regret" sites selected across predictive uncertainty draws and competing priorities vs. contested sites requiring democratic governance.

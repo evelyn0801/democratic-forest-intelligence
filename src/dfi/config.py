@@ -1,0 +1,351 @@
+"""Universal study-area configuration and biome/compute-region presets.
+
+Every notebook and module in ``dfi`` accepts a :class:`StudyAreaConfig` so end
+users can redirect the entire pipeline to any forest landscape on Earth without
+editing analysis code.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+from shapely.geometry import box
+
+# Verified ESA WorldCover v200 (10 m) classification schema
+WORLDCOVER_CLASSES: dict[int, dict[str, str]] = {
+    10: {"name": "Tree cover", "color": "#006400", "role": "existing_forest"},
+    20: {"name": "Shrubland", "color": "#FFBB22", "role": "candidate_restoration"},
+    30: {"name": "Grassland", "color": "#FFFF4C", "role": "conditional_grassland"},
+    40: {"name": "Cropland", "color": "#F096FF", "role": "conditional_cropland"},
+    50: {"name": "Built-up", "color": "#FA0000", "role": "excluded_human"},
+    60: {"name": "Bare / sparse vegetation", "color": "#B4B4B4", "role": "candidate_restoration"},
+    70: {"name": "Snow and ice", "color": "#F0F0F0", "role": "excluded_ecological"},
+    80: {"name": "Permanent water bodies", "color": "#0064C8", "role": "excluded_ecological"},
+    90: {"name": "Herbaceous wetland", "color": "#0096A0", "role": "excluded_ecological"},
+    95: {"name": "Mangroves", "color": "#00CF75", "role": "excluded_ecological"},
+    100: {"name": "Moss and lichen", "color": "#FAE6A0", "role": "excluded_ecological"},
+}
+
+# Parametric regional electricity carbon intensity (gCO2e/kWh) and data-center
+# water usage effectiveness (WUE, L/kWh, direct + indirect bounds) for Layer 3.
+# Values represent transparent, published literature ranges (explicitly carrying
+# low/high uncertainty bounds rather than false single-point precision).
+COMPUTE_REGIONS: dict[str, dict[str, Any]] = {
+    "CA-ON": {
+        "label": "Ontario, Canada (Hydro + Nuclear dominant)",
+        "carbon_intensity_g_per_kwh": 35.0,
+        "carbon_range": (25.0, 60.0),
+        "wue_l_per_kwh": 1.1,
+        "wue_range": (0.5, 2.2),
+        "pue": 1.25,
+    },
+    "CA-QC": {
+        "label": "Quebec, Canada (Hydro dominant)",
+        "carbon_intensity_g_per_kwh": 15.0,
+        "carbon_range": (10.0, 25.0),
+        "wue_l_per_kwh": 0.9,
+        "wue_range": (0.4, 1.8),
+        "pue": 1.20,
+    },
+    "US-NW": {
+        "label": "US Pacific Northwest (Hydro + Gas mix)",
+        "carbon_intensity_g_per_kwh": 220.0,
+        "carbon_range": (140.0, 320.0),
+        "wue_l_per_kwh": 1.6,
+        "wue_range": (0.8, 3.0),
+        "pue": 1.20,
+    },
+    "CLOUD-US-EAST": {
+        "label": "US-East Hyperscale Cloud Average",
+        "carbon_intensity_g_per_kwh": 380.0,
+        "carbon_range": (300.0, 480.0),
+        "wue_l_per_kwh": 2.4,
+        "wue_range": (1.2, 4.5),
+        "pue": 1.15,
+    },
+    "EU-AVG": {
+        "label": "European Union Grid Average",
+        "carbon_intensity_g_per_kwh": 230.0,
+        "carbon_range": (150.0, 320.0),
+        "wue_l_per_kwh": 1.5,
+        "wue_range": (0.7, 2.8),
+        "pue": 1.25,
+    },
+    "BR": {
+        "label": "Brazil National Grid (Hydro + Renewables)",
+        "carbon_intensity_g_per_kwh": 95.0,
+        "carbon_range": (60.0, 160.0),
+        "wue_l_per_kwh": 1.8,
+        "wue_range": (0.9, 3.5),
+        "pue": 1.35,
+    },
+    "GLOBAL-AVG": {
+        "label": "Global Electricity Grid Average",
+        "carbon_intensity_g_per_kwh": 475.0,
+        "carbon_range": (380.0, 580.0),
+        "wue_l_per_kwh": 2.2,
+        "wue_range": (1.1, 4.0),
+        "pue": 1.30,
+    },
+}
+
+DEFAULT_EXCLUDED_WORLDCOVER: tuple[int, ...] = (50, 70, 80, 90, 95, 100)
+
+
+def _default_presets_path() -> Path:
+    """Locate ``configs/study_areas.yaml`` relative to the repo root."""
+    here = Path(__file__).resolve()
+    for parent in [here.parent.parent.parent, Path.cwd()]:
+        candidate = parent / "configs" / "study_areas.yaml"
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        "Could not locate configs/study_areas.yaml. Pass an explicit path to load_preset()."
+    )
+
+
+@dataclass
+class StudyAreaConfig:
+    """Portable configuration describing any forest study area on Earth.
+
+    Parameters
+    ----------
+    id:
+        Short filesystem-safe identifier (e.g., ``"ottawa_gatineau_corridor"``).
+    name:
+        Human-readable landscape name.
+    bbox:
+        WGS84 bounding box ``(west, south, east, north)`` in decimal degrees.
+    biome:
+        Ecological biome or forest region label.
+    hemisphere:
+        ``"north"`` or ``"south"`` (inferred automatically from latitude if omitted).
+    growing_season_months:
+        Two-element ``(start_month, end_month)`` tuple (1–12). Supports year
+        wrap-around for Southern Hemisphere summers (e.g., ``(11, 3)``).
+    baseline_year:
+        Earlier Sentinel-2 comparison year (pre-disturbance / baseline).
+    recent_year:
+        Later Sentinel-2 comparison year (recent state / post-disturbance).
+    grid_cell_size_m:
+        Size of hexagonal/square spatial planning units in meters (default 250 m).
+    max_cloud_cover_pct:
+        Initial STAC scene cloud-cover filter (%). Loaders adaptively widen if needed.
+    excluded_worldcover_classes:
+        Hard-excluded ESA WorldCover class codes that must never be afforested
+        (built-up, water, snow/ice, wetlands, mangroves, moss/lichen).
+    protect_native_grasslands:
+        When True, also excludes ESA WorldCover class 30 (Grassland) to prevent
+        harmful afforestation of native prairies, savannas, or alvars.
+    allow_cropland_restoration:
+        When False, excludes ESA WorldCover class 40 (Cropland) to protect active
+        food production; set True to model marginal-farmland / agroforestry transitions.
+    compute_region:
+        Key from :data:`COMPUTE_REGIONS` for Layer 3 energy/water/carbon accounting.
+    reference_disturbance_note:
+        Ecological context on known disturbances or restoration priorities.
+    territorial_context:
+        Explicit non-reductive acknowledgment of Indigenous territories, treaties,
+        and local governance institutions applicable to this landscape.
+    sovereignty_mask_geojson:
+        Optional local path to a GeoJSON polygon layer marking sovereign or
+        non-consented lands that must be hard-excluded from optimization.
+    optional_local_layers:
+        Optional mapping of local GIS overrides (e.g., municipal woodlands, FRI).
+    allow_large_area:
+        Safety guard preventing accidental continental bounding boxes in Colab RAM.
+    """
+
+    id: str
+    name: str
+    bbox: tuple[float, float, float, float]
+    biome: str = "Unspecified Forest Biome"
+    hemisphere: str | None = None
+    growing_season_months: tuple[int, int] | None = None
+    baseline_year: int = 2020
+    recent_year: int = 2023
+    grid_cell_size_m: int = 250
+    max_cloud_cover_pct: int = 15
+    excluded_worldcover_classes: tuple[int, ...] = DEFAULT_EXCLUDED_WORLDCOVER
+    protect_native_grasslands: bool = True
+    allow_cropland_restoration: bool = False
+    compute_region: str = "GLOBAL-AVG"
+    reference_disturbance_note: str = ""
+    territorial_context: str = (
+        "Verify local Indigenous nations, treaty obligations, FPIC, and OCAP/CARE "
+        "data sovereignty frameworks before applying outputs to real land decisions."
+    )
+    sovereignty_mask_geojson: str | None = None
+    optional_local_layers: dict[str, str] = field(default_factory=dict)
+    allow_large_area: bool = False
+
+    def __post_init__(self) -> None:
+        if len(self.bbox) != 4:
+            raise ValueError("bbox must be a 4-tuple of (west, south, east, north).")
+        west, south, east, north = (float(v) for v in self.bbox)
+        if not (-180.0 <= west < east <= 180.0):
+            raise ValueError(f"Invalid longitude bounds: west={west}, east={east}")
+        if not (-90.0 <= south < north <= 90.0):
+            raise ValueError(f"Invalid latitude bounds: south={south}, north={north}")
+        self.bbox = (west, south, east, north)
+
+        if self.hemisphere is None:
+            self.hemisphere = "north" if self.centroid_lat >= 0 else "south"
+        if self.hemisphere not in {"north", "south"}:
+            raise ValueError(f"hemisphere must be 'north' or 'south', got {self.hemisphere!r}")
+
+        if self.growing_season_months is None:
+            self.growing_season_months = (6, 8) if self.hemisphere == "north" else (1, 3)
+        else:
+            m0, m1 = int(self.growing_season_months[0]), int(self.growing_season_months[1])
+            if not (1 <= m0 <= 12 and 1 <= m1 <= 12):
+                raise ValueError(f"growing_season_months must be in 1..12, got {(m0, m1)}")
+            self.growing_season_months = (m0, m1)
+
+        self.excluded_worldcover_classes = tuple(int(c) for c in self.excluded_worldcover_classes)
+
+        if self.baseline_year >= self.recent_year:
+            raise ValueError(
+                f"baseline_year ({self.baseline_year}) must be earlier than "
+                f"recent_year ({self.recent_year})."
+            )
+        if self.grid_cell_size_m < 30:
+            raise ValueError("grid_cell_size_m should be >= 30 m to match DEM/Sentinel resolution.")
+        if self.compute_region not in COMPUTE_REGIONS:
+            raise ValueError(
+                f"Unknown compute_region {self.compute_region!r}. "
+                f"Choose from {sorted(COMPUTE_REGIONS)}."
+            )
+        if not self.allow_large_area and self.approx_area_km2 > 2500.0:
+            raise ValueError(
+                f"Study area is ~{self.approx_area_km2:,.0f} km^2 (> 2,500 km^2 Colab guard). "
+                "Shrink bbox to ~15-30 km across or set allow_large_area=True explicitly."
+            )
+
+    @property
+    def centroid_lon(self) -> float:
+        return 0.5 * (self.bbox[0] + self.bbox[2])
+
+    @property
+    def centroid_lat(self) -> float:
+        return 0.5 * (self.bbox[1] + self.bbox[3])
+
+    @property
+    def utm_epsg(self) -> int:
+        """Return the metric UTM EPSG code for the study-area centroid."""
+        zone = math.floor((self.centroid_lon + 180.0) / 6.0) + 1
+        zone = max(1, min(60, zone))
+        return (32600 if self.centroid_lat >= 0 else 32700) + zone
+
+    @property
+    def approx_area_km2(self) -> float:
+        """Approximate geodesic bounding-box area in km^2."""
+        west, south, east, north = self.bbox
+        km_per_deg_lat = 111.32
+        km_per_deg_lon = 111.32 * math.cos(math.radians(self.centroid_lat))
+        return abs(north - south) * km_per_deg_lat * abs(east - west) * km_per_deg_lon
+
+    @property
+    def approx_area_ha(self) -> float:
+        return self.approx_area_km2 * 100.0
+
+    @property
+    def bbox_polygon_wgs84(self):
+        return box(*self.bbox)
+
+    @property
+    def effective_excluded_classes(self) -> tuple[int, ...]:
+        """Full set of ESA WorldCover codes excluded from tree-planting restoration."""
+        excluded = set(self.excluded_worldcover_classes)
+        if self.protect_native_grasslands:
+            excluded.add(30)
+        if not self.allow_cropland_restoration:
+            excluded.add(40)
+        return tuple(sorted(excluded))
+
+    @property
+    def compute_profile(self) -> dict[str, Any]:
+        return COMPUTE_REGIONS[self.compute_region]
+
+    def growing_season_range(self, year: int) -> str:
+        """Return an ISO-8601 STAC datetime interval for the growing season."""
+        assert self.growing_season_months is not None
+        m_start, m_end = self.growing_season_months
+        end_day = {
+            1: 31, 2: 28, 3: 31, 4: 30, 5: 31, 6: 30,
+            7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
+        }[m_end]
+        start_year = year - 1 if m_start > m_end else year
+        return f"{start_year:04d}-{m_start:02d}-01/{year:04d}-{m_end:02d}-{end_day:02d}"
+
+    @classmethod
+    def from_bbox(
+        cls,
+        study_id: str,
+        name: str,
+        bbox: tuple[float, float, float, float] | list[float],
+        **kwargs: Any,
+    ) -> StudyAreaConfig:
+        """Construct a custom study area for any bounding box on Earth."""
+        return cls(
+            id=study_id,
+            name=name,
+            bbox=(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])),
+            **kwargs,
+        )
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> StudyAreaConfig:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return cls(**data)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["bbox"] = list(self.bbox)
+        d["growing_season_months"] = list(self.growing_season_months or ())
+        d["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
+        d["effective_excluded_classes"] = list(self.effective_excluded_classes)
+        d["utm_epsg"] = self.utm_epsg
+        d["approx_area_km2"] = round(self.approx_area_km2, 2)
+        d["approx_area_ha"] = round(self.approx_area_ha, 1)
+        return d
+
+    def to_yaml(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self)
+        payload["bbox"] = list(self.bbox)
+        payload["growing_season_months"] = list(self.growing_season_months or ())
+        payload["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
+        out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+        return out
+
+
+def list_presets(presets_path: str | Path | None = None) -> list[str]:
+    """Return all available preset study-area IDs."""
+    path = Path(presets_path) if presets_path else _default_presets_path()
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return sorted(raw.get("presets", {}).keys())
+
+
+def load_preset(
+    preset_id: str = "ottawa_gatineau_corridor",
+    presets_path: str | Path | None = None,
+    **overrides: Any,
+) -> StudyAreaConfig:
+    """Load a built-in study-area preset with optional parameter overrides."""
+    path = Path(presets_path) if presets_path else _default_presets_path()
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    presets = raw.get("presets", {})
+    if preset_id not in presets:
+        raise KeyError(
+            f"Unknown preset {preset_id!r}. Available presets: {sorted(presets.keys())}"
+        )
+    params = dict(presets[preset_id])
+    params["id"] = preset_id
+    params.update(overrides)
+    return StudyAreaConfig(**params)

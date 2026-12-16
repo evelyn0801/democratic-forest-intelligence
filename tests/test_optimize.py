@@ -1,0 +1,131 @@
+"""Unit tests for Phase 5 multi-objective restoration optimization (MILP, NSGA-II, UQ)."""
+
+from __future__ import annotations
+
+import geopandas as gpd
+import numpy as np
+from shapely.geometry import box
+
+from dfi.optimize import (
+    ResourceConstraints,
+    build_candidate_optimization_table,
+    compute_epsilon_constraint_frontier,
+    compute_nsga2_4obj_frontier,
+    evaluate_uncertainty_robustness,
+    run_scenarios_a_through_e,
+)
+
+
+def _synthetic_candidates_with_tradeoffs(n: int = 40) -> gpd.GeoDataFrame:
+    """Create 40 candidate units + 5 excluded units where 4 ecological objectives conflict."""
+    rng = np.random.default_rng(123)
+    pathways = [
+        "assisted_natural_regeneration",
+        "degraded_forest_recovery",
+        "riparian_buffer_restoration",
+        "active_corridor_reconnection",
+    ]
+    rows = []
+    geoms = []
+    for i in range(n + 5):
+        geoms.append(box(i * 250, 0, (i + 1) * 250, 250))
+        is_excluded = i >= n
+        is_sov = i == n + 4
+        # Partition candidates into 4 specialized quadrants so objectives genuinely conflict
+        q = i % 4
+        rows.append(
+            {
+                "unit_id": i + 1,
+                "area_ha": 6.25,
+                "restorable_area_ha": 0.0 if is_excluded else float(rng.uniform(2.0, 5.5)),
+                "is_restoration_candidate": not is_excluded,
+                "sovereignty_excluded": is_sov,
+                "restoration_pathway": "excluded_non_forest_ecosystem" if is_excluded else pathways[q],
+                # Quadrant 0: strong carbon structural deficit
+                "sar_hv_mean_db": -22.0 if q == 0 else -15.0,
+                "site_potential_hv_db": -10.0 if q == 0 else -13.0,
+                "site_potential_ci_low_db": -13.0 if q == 0 else -14.5,
+                "site_potential_ci_high_db": -8.0 if q == 0 else -11.5,
+                # Quadrant 1: strong biodiversity (near protected area + high TRI + quiet)
+                "mean_dist_to_forest_m": 20.0 if q == 1 else 350.0,
+                "dist_to_protected_m": 50.0 if q == 1 else 4000.0,
+                "tri_mean_m": 15.0 if q == 1 else 1.0,
+                "shannon_lc_diversity": 1.4 if q == 1 else 0.2,
+                "built_frac": 0.0,
+                "dist_to_road_m": 1200.0 if q == 1 else 50.0,
+                # Quadrant 2: strong graph connectivity bridge
+                "delta_pc_rel_pct": float(rng.uniform(0.08, 0.20)) if q == 2 else float(rng.uniform(0.0, 0.01)),
+                # Quadrant 3: strong riparian + disturbance resilience
+                "dist_to_waterway_m": 20.0 if q == 3 else 1500.0,
+                "twi_mean": 12.0 if q == 3 else 4.0,
+                "disturbed_pixel_frac": 0.35 if q == 3 else 0.0,
+                "dnbr_mean": 0.14 if q == 3 else 0.0,
+            }
+        )
+    return gpd.GeoDataFrame(rows, geometry=geoms, crs="EPSG:32618")
+
+
+def test_candidate_table_excludes_protected_and_orders_uq_bounds() -> None:
+    raw = _synthetic_candidates_with_tradeoffs(n=40)
+    cands = build_candidate_optimization_table(raw, regional_forest_agb_mg_per_ha=120.0)
+    assert len(cands) == 40
+    assert (~cands["sovereignty_excluded"].astype(bool)).all()
+    assert (cands["b_carbon_tco2e_low"] <= cands["b_carbon_tco2e"]).all()
+    assert (cands["b_carbon_tco2e"] <= cands["b_carbon_tco2e_high"]).all()
+    assert (cands["unit_cost"] > 0).all()
+
+
+def test_scenarios_a_to_e_respect_constraints_and_expose_tradeoffs() -> None:
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=40))
+    constraints = ResourceConstraints(max_budget=180_000.0, max_area_ha=50.0, max_labor_days=750.0)
+
+    sols, summary_df, jaccard_df = run_scenarios_a_through_e(cands, constraints)
+    assert len(summary_df) == 5
+    assert jaccard_df.shape == (5, 5)
+
+    for s in sols.values():
+        assert s.status == "optimal"
+        assert s.total_cost <= constraints.max_budget + 1e-6
+        assert s.total_area_ha <= constraints.max_area_ha + 1e-6
+        assert s.total_labor_days <= constraints.max_labor_days + 1e-6
+
+    # Anchor scenarios must win on their own objective and genuinely differ spatially!
+    assert sols["scenario_a_carbon"].carbon_tco2e_mid > sols["scenario_b_biodiversity"].carbon_tco2e_mid
+    assert sols["scenario_b_biodiversity"].biodiversity_ha_eq > sols["scenario_a_carbon"].biodiversity_ha_eq
+    assert sols["scenario_c_connectivity"].connectivity_dpc > sols["scenario_a_carbon"].connectivity_dpc
+    assert sols["scenario_d_resilience"].resilience_ha_eq > sols["scenario_a_carbon"].resilience_ha_eq
+    # Jaccard overlap between Carbon-First and Connectivity-First should show genuine conflict (< 0.8)
+    assert jaccard_df.loc["scenario_a_carbon", "scenario_c_connectivity"] < 0.8
+
+    # Minimax Balanced Scenario E must improve the worst-case objective % over extreme anchors
+    by_s = summary_df.set_index("scenario_id")
+    pct_cols = ["carbon_pct_of_max", "biodiversity_pct_of_max", "connectivity_pct_of_max", "resilience_pct_of_max"]
+    worst_e = float(by_s.loc["scenario_e_balanced", pct_cols].min())
+    worst_a = float(by_s.loc["scenario_a_carbon", pct_cols].min())
+    assert worst_e > worst_a
+
+
+def test_epsilon_constraint_frontier_and_nsga2_and_uq_robustness() -> None:
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=36))
+    constraints = ResourceConstraints(max_budget=160_000.0, max_area_ha=45.0, max_labor_days=700.0)
+
+    p2d = compute_epsilon_constraint_frontier(
+        cands, constraints, primary_obj="carbon", secondary_obj="biodiversity", n_points=8
+    )
+    assert len(p2d) >= 5
+    # Secondary objective increases along frontier while primary trades off (non-increasing)
+    assert p2d["biodiversity"].iloc[-1] > p2d["biodiversity"].iloc[0]
+    assert p2d["carbon"].iloc[0] >= p2d["carbon"].iloc[-1]
+
+    nsga_df, nsga_masks = compute_nsga2_4obj_frontier(cands, constraints, pop_size=24, n_gen=20, seed=42)
+    assert len(nsga_df) >= 5
+    assert nsga_masks.shape == (len(nsga_df), len(cands))
+    assert (nsga_df["cost"] <= constraints.max_budget + 1e-6).all()
+    assert (nsga_df["area_ha"] <= constraints.max_area_ha + 1e-6).all()
+
+    rob_df = evaluate_uncertainty_robustness(cands, constraints, n_draws=12, seed=42)
+    assert len(rob_df) == len(cands)
+    assert ((rob_df["selection_prob_uq"] >= 0.0) & (rob_df["selection_prob_uq"] <= 1.0)).all()
+    assert set(rob_df["robustness_tier"]).issubset(
+        {"robust_no_regret", "uncertain_sensitive", "rarely_selected"}
+    )

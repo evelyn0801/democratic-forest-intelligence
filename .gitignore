@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data & large geospatial caches (reproducible from STAC/APIs)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+*.tif
+*.tiff
+*.gpkg
+*.parquet
+*.nc
+*.zarr/
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store
+.env
