@@ -160,3 +160,15 @@ def test_profile_callable_captures_transient_peak_memory() -> None:
 
     _, tel = profile_callable("transient_alloc", _alloc)
     assert tel.peak_rss_gb > base_gb + 0.08
+
+
+def test_codecarbon_cross_check_is_optional_and_safe() -> None:
+    from dfi.footprint import COMPUTE_REGION_ISO3
+
+    _, tel = profile_callable(
+        "cc", lambda: float(np.ones((500, 500)).sum()), use_codecarbon=True,
+        codecarbon_country_iso3=COMPUTE_REGION_ISO3["CA-ON"],
+    )
+    # Installed -> non-negative measurements; not installed -> None, never an exception
+    assert tel.codecarbon_energy_kwh is None or tel.codecarbon_energy_kwh >= 0.0
+    assert tel.wall_sec > 0

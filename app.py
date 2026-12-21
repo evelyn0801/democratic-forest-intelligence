@@ -29,6 +29,7 @@ if str(SRC_DIR) not in sys.path:
 from dfi.config import COMPUTE_REGIONS, get_active_study
 from dfi.governance import DEFAULT_REGIME_SPECS
 from dfi.prototype import (
+    PARTICIPATORY_EVALUATION_ITEMS,
     REGIME_BY_ID,
     DeliberationSession,
     StakeholderPreferences,
@@ -40,6 +41,7 @@ from dfi.prototype import (
     discover_processed_studies,
     landscape_resource_ranges,
     load_study_bundle,
+    summarize_participatory_evaluations,
 )
 
 st.set_page_config(
@@ -206,12 +208,13 @@ def main() -> None:
         f"{ct['solve_sec']:.2f}s · {ct['solve_carbon_mg']:.3f} mg CO₂e",
     )
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "🗺️ Active Scenario & Spatial Map",
             "📊 Trade-Offs, Pareto & CQR Uncertainty",
             "🤝 Side-by-Side Deliberation & Briefing",
             "⚖️ Transparency: Compute, Sovereignty & OCAP®/CARE",
+            "📝 Participatory Evaluation",
         ]
     )
 
@@ -391,6 +394,31 @@ def main() -> None:
         st.markdown("### Non-Reductive Territorial Context & OCAP® / CARE Readiness Audit")
         st.warning(f"**Territorial Context:** {bundle.cfg.territorial_context}")
         st.dataframe(bundle.ocap_care_df, hide_index=True, width="stretch")
+
+
+    with tab5:
+        st.markdown("### Participatory Testing: Transparency & Technocratic-Bias Evaluation")
+        st.caption(
+            "Anonymous: no names or contact details are collected. Responses are appended to "
+            "this study area's `participatory_evaluations.jsonl`. Research with human participants "
+            "requires research-ethics-board approval before use."
+        )
+        with st.form("participatory_evaluation", clear_on_submit=True):
+            role = st.text_input("Your role (self-described, e.g., resident, conservation authority)")
+            answers = {
+                item["id"]: st.slider(item["text"], 1, 5, 3, key=f"eval_{item['id']}")
+                for item in PARTICIPATORY_EVALUATION_ITEMS
+            }
+            comments = st.text_area("What was missing, confusing, or misleading?")
+            if st.form_submit_button("Submit Evaluation"):
+                session.record_participant_evaluation(
+                    answers, participant_role=role, comments=comments, proposal_name=prefs.proposal_name
+                )
+                st.success("Thank you — your evaluation was recorded.")
+        summary_df = summarize_participatory_evaluations(session.load_participant_evaluations())
+        if not summary_df.empty:
+            st.markdown("#### Aggregated Responses (higher = better for democratic deliberation)")
+            st.dataframe(summary_df, hide_index=True, width="stretch")
 
 
 if __name__ == "__main__":

@@ -35,9 +35,10 @@ from dfi.footprint import extract_layer3_cost_tag
 from dfi.optimize import (
     OBJECTIVE_COLS,
     ResourceConstraints,
+    append_extra_cap_rows,
     solve_weighted_milp_scenario,
 )
-from dfi.utils import milp_solution_status, write_json
+from dfi.utils import log_experiment, milp_solution_status, write_json
 
 
 @dataclass(frozen=True)
@@ -720,6 +721,7 @@ def _solve_participatory_minimax(
         a_rows.append(row_card)
         lbs.append(float(constraints.min_units))
         ubs.append(float(constraints.max_units) if constraints.max_units is not None else float(n))
+        append_extra_cap_rows(a_rows, lbs, ubs, cands, constraints, n_aux_vars=1)
 
         # Minimax objective parity: (B_k(x) / B_k*) - tau >= 0
         for obj_key, col in OBJECTIVE_COLS.items():
@@ -823,6 +825,8 @@ def solve_governance_regime(
         float(constraints.max_labor_days),
         float(constraints.max_units) if constraints.max_units is not None else float(n),
     ]
+    # Extra finite resources (water, planting stock, ...) bind every regime identically
+    append_extra_cap_rows(base_a, base_lb, base_ub, cands, constraints)
 
     if spec.optimization_mode == "market_npv":
         unit_npv = pv_rev_mid - eff_cost
@@ -832,8 +836,9 @@ def solve_governance_regime(
             status = "market_unviable_at_price"
         else:
             # Allow 0..n units among NPV-positive parcels (never force negative-NPV selection)
-            a_m = [eff_cost, areas, eff_labor, np.ones(n, dtype=np.float64)]
-            lb_m = [-np.inf, -np.inf, -np.inf, 0.0]
+            a_m = list(base_a)
+            lb_m = list(base_lb)
+            lb_m[3] = 0.0  # cardinality row: allow selecting zero NPV-positive units
             ub_m = list(base_ub)
             mask, status = _solve_milp_binary(
                 c_obj=-np.maximum(unit_npv, 0.0),
@@ -1547,6 +1552,14 @@ def save_governance_artifacts(
     paths["allocations_parquet"] = p_geo
 
     p_json = write_json(out / "governance_simulation_summary.json", suite_out["summary"])
+    summary = suite_out["summary"]
+    log_experiment(
+        out,
+        "phase6_governance_simulator",
+        params={k: summary.get(k) for k in ("constraints", "governance_params", "sovereignty_analysis")},
+        metrics={"regimes": summary.get("regimes")},
+        artifacts=[p_comp, p_geo, p_json],
+    )
     paths["summary_json"] = p_json
 
     return paths

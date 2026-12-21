@@ -332,3 +332,43 @@ def test_interface_resource_ranges_scale_to_landscape(tmp_path: Path) -> None:
     for key, val in res["defaults"].items():
         rng = res["ranges"][key]
         assert rng["min"] <= val <= rng["max"]
+
+
+def test_participatory_evaluation_is_anonymous_and_reverse_scored(tmp_path: Path) -> None:
+    import pytest
+
+    from dfi.prototype import EVALUATION_FILENAME, summarize_participatory_evaluations
+
+    bundle = load_study_bundle(_build_temp_study_dir(tmp_path))
+    session = DeliberationSession(bundle)
+    session.record_participant_evaluation({"transparency": 5, "authority": 1}, participant_role="resident")
+    session.record_participant_evaluation({"transparency": 2, "authority": 5}, participant_role="resident")
+    with pytest.raises(ValueError):
+        session.record_participant_evaluation({"transparency": 9})
+    with pytest.raises(KeyError):
+        session.record_participant_evaluation({"email": 3})
+
+    records = session.load_participant_evaluations()
+    assert (bundle.study_dir / EVALUATION_FILENAME).exists() and len(records) == 2
+    assert all(set(r) >= {"participant_role", "responses"} and "name" not in r for r in records)
+    summary = summarize_participatory_evaluations(records).set_index("item")
+    # "authority" is reverse-scored: answers 1 and 5 become 5 and 1 -> mean 3
+    assert summary.loc["authority", "mean_score"] == 3.0
+    assert summary.loc["transparency", "favorable_share"] == 0.5
+
+
+def test_extra_caps_bind_in_closed_loop(tmp_path: Path) -> None:
+    bundle = load_study_bundle(_build_temp_study_dir(tmp_path))
+    prop = reoptimize_from_stakeholder_preferences(
+        bundle,
+        StakeholderPreferences(
+            optimization_strategy="minimax_balanced",
+            max_budget=220_000.0,
+            max_area_ha=50.0,
+            max_labor_days=900.0,
+            extra_caps={"water_m3": 150.0},
+        ),
+    )
+    used = float(bundle.candidates.loc[prop.selected_mask_full, "unit_water_m3"].sum())
+    assert used <= 150.0 + 1e-6
+    assert "water_m3 <= 150" in prop.assumptions_statement

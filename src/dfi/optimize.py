@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import time
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
 
-from dfi.utils import milp_solution_status, write_json
+from dfi.utils import log_experiment, milp_solution_status, write_json
 
 OBJECTIVE_COLS: dict[str, str] = {
     "carbon": "b_carbon_tco2e",
@@ -44,30 +44,49 @@ OBJECTIVE_LABELS: dict[str, str] = {
 }
 
 # Realistic pathway-differentiated restoration costs (currency/ha), crew labor
-# (person-days/ha), and 30-year carbon realization factors (overridable by users).
+# (person-days/ha), 30-year carbon realization factors, first-year establishment
+# water (m3/ha, watering of planted stock) and planting stock (seedlings/ha).
+# All values are transparent, documented assumptions to be overridden with local data.
 DEFAULT_PATHWAY_ECONOMICS: dict[str, dict[str, float]] = {
     "assisted_natural_regeneration": {
         "cost_per_ha": 1800.0,
         "labor_days_per_ha": 6.0,
         "carbon_realization_30yr": 0.75,
+        "water_m3_per_ha": 0.0,
+        "seedlings_per_ha": 400.0,
     },
     "degraded_forest_recovery": {
         "cost_per_ha": 3200.0,
         "labor_days_per_ha": 12.0,
         "carbon_realization_30yr": 0.55,
+        "water_m3_per_ha": 10.0,
+        "seedlings_per_ha": 800.0,
     },
     "riparian_buffer_restoration": {
         "cost_per_ha": 4800.0,
         "labor_days_per_ha": 16.0,
         "carbon_realization_30yr": 0.85,
+        "water_m3_per_ha": 25.0,
+        "seedlings_per_ha": 1600.0,
     },
     "active_corridor_reconnection": {
         "cost_per_ha": 6500.0,
         "labor_days_per_ha": 22.0,
         "carbon_realization_30yr": 0.90,
+        "water_m3_per_ha": 40.0,
+        "seedlings_per_ha": 2000.0,
     },
 }
 
+
+#: Optional community-defined objective (only present when a community-supplied layer is attached)
+COMMUNITY_OBJECTIVE_COL = "b_community_priority_ha_eq"
+
+#: Physical resource columns that can be capped through ``ResourceConstraints.extra_caps``
+RESOURCE_COLUMNS: dict[str, str] = {
+    "water_m3": "unit_water_m3",
+    "seedlings": "unit_seedlings",
+}
 
 # Plausible range for regional mature-forest aboveground biomass priors (Mg dry matter / ha)
 MATURE_AGB_BOUNDS_MG_PER_HA: tuple[float, float] = (30.0, 450.0)
@@ -102,6 +121,9 @@ class ResourceConstraints:
     max_labor_days: float = 4_500.0
     min_units: int = 1
     max_units: int | None = None
+    #: Additional finite physical resources, keyed by ``RESOURCE_COLUMNS`` name or by any
+    #: per-unit candidate column (e.g., ``{"water_m3": 2500.0, "seedlings": 400_000}``).
+    extra_caps: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def scaled_to_landscape(
@@ -171,6 +193,8 @@ class ScenarioSolution:
     resilience_ha_eq: float
     pathway_breakdown: dict[str, int]
     solve_sec: float
+    community_priority_ha_eq: float = 0.0
+    resource_use: dict[str, float] = field(default_factory=dict)
 
 
 def _minmax_scale(arr: np.ndarray) -> np.ndarray:
@@ -190,8 +214,16 @@ def build_candidate_optimization_table(
     regional_forest_agb_mg_per_ha: float = 110.0,
     connectivity_col: str = "delta_pc_rel_pct",
     pathway_economics: dict[str, dict[str, float]] | None = None,
+    community_priority_col: str | None = None,
 ) -> gpd.GeoDataFrame:
     """Compute the 4 biophysical objectives, uncertainty bounds, and costs for candidates.
+
+    ``community_priority_col`` optionally names a planning-unit column carrying
+    *locally defined* ecological or cultural priorities (higher = higher
+    priority), e.g. a layer supplied by an Indigenous Nation, a conservation
+    authority, or a community assembly via ``dfi.local_layers``. It becomes a
+    separate fifth objective (``b_community_priority_ha_eq``) and Scenario F;
+    ``dfi`` never invents these priorities itself.
 
     Filters strictly to ``is_restoration_candidate == True``, ``restorable_area_ha > 0``,
     and ``sovereignty_excluded == False`` so hard ecological and sovereignty
@@ -221,8 +253,13 @@ def build_candidate_optimization_table(
     labor_per_ha = np.array([econ.get(p, econ["active_corridor_reconnection"])["labor_days_per_ha"] for p in pathways])
     carb_real = np.array([econ.get(p, econ["active_corridor_reconnection"])["carbon_realization_30yr"] for p in pathways])
 
+    water_per_ha = np.array([econ.get(p, econ["active_corridor_reconnection"]).get("water_m3_per_ha", 0.0) for p in pathways])
+    seed_per_ha = np.array([econ.get(p, econ["active_corridor_reconnection"]).get("seedlings_per_ha", 0.0) for p in pathways])
+
     cands["unit_cost"] = np.round(area_ha * cost_per_ha, 2)
     cands["unit_labor_days"] = np.round(area_ha * labor_per_ha, 2)
+    cands["unit_water_m3"] = np.round(area_ha * water_per_ha, 2)
+    cands["unit_seedlings"] = np.round(area_ha * seed_per_ha, 0)
 
     # 1. B_carbon (tonnes CO2e over 30 years) with CQR Low/Mid/High uncertainty bounds
     # Convert dry biomass (Mg/ha) -> tCO2e/ha via 0.47 (C frac) * (44/12) = 1.7233
@@ -325,7 +362,51 @@ def build_candidate_optimization_table(
     cands["resilience_quality_score"] = np.round(res_quality, 4)
     cands["b_resilience_ha_eq"] = np.round(area_ha * res_quality, 4)
 
+    # 5. Optional community-defined priorities (only from a community-supplied layer)
+    if community_priority_col:
+        if community_priority_col not in cands.columns:
+            raise KeyError(
+                f"community_priority_col {community_priority_col!r} not found; attach the "
+                "community layer with dfi.local_layers.attach_local_layers() first."
+            )
+        prio = pd.to_numeric(cands[community_priority_col], errors="coerce").to_numpy(dtype=np.float64)
+        cands["community_priority_score"] = np.round(np.where(np.isfinite(prio), _minmax_scale(prio), 0.0), 4)
+        cands[COMMUNITY_OBJECTIVE_COL] = np.round(area_ha * cands["community_priority_score"], 4)
+        cands.attrs["community_priority_source_col"] = community_priority_col
+
     return cands
+
+
+def _extra_cap_vectors(
+    cands: pd.DataFrame, constraints: ResourceConstraints
+) -> list[tuple[str, np.ndarray, float]]:
+    """Resolve ``constraints.extra_caps`` into ``(column, per-unit vector, cap)`` triples."""
+    out: list[tuple[str, np.ndarray, float]] = []
+    for key, cap in (constraints.extra_caps or {}).items():
+        col = RESOURCE_COLUMNS.get(key, key)
+        if col not in cands.columns:
+            raise KeyError(f"Resource cap {key!r} needs candidate column {col!r}.")
+        out.append((col, pd.to_numeric(cands[col], errors="coerce").fillna(0.0).to_numpy(np.float64), float(cap)))
+    return out
+
+
+def append_extra_cap_rows(
+    a_rows: list[np.ndarray],
+    lbs: list[float],
+    ubs: list[float],
+    cands: pd.DataFrame,
+    constraints: ResourceConstraints,
+    n_aux_vars: int = 0,
+) -> None:
+    """Append ``extra_caps`` rows (water, seedlings, ...) to MILP constraint lists in place.
+
+    ``n_aux_vars`` zero-pads rows for auxiliary continuous variables (e.g., the
+    Chebyshev ``t``/``tau``) placed after the binary unit decisions.
+    """
+    for _, vec, cap in _extra_cap_vectors(cands, constraints):
+        a_rows.append(np.concatenate([vec, np.zeros(n_aux_vars)]) if n_aux_vars else vec)
+        lbs.append(-np.inf)
+        ubs.append(cap)
 
 
 def _build_base_milp_constraints(
@@ -347,6 +428,7 @@ def _build_base_milp_constraints(
         float(constraints.max_labor_days),
         float(constraints.max_units) if constraints.max_units is not None else float(n),
     ]
+    append_extra_cap_rows(a_rows, lb, ub, cands, constraints)
     return [LinearConstraint(np.vstack(a_rows), lb=np.array(lb), ub=np.array(ub))]
 
 
@@ -378,6 +460,16 @@ def _summarize_solution(
         resilience_ha_eq=round(float(sel["b_resilience_ha_eq"].sum()), 2),
         pathway_breakdown=sel["restoration_pathway"].value_counts().to_dict(),
         solve_sec=round(solve_sec, 4),
+        community_priority_ha_eq=(
+            round(float(sel[COMMUNITY_OBJECTIVE_COL].sum()), 2)
+            if COMMUNITY_OBJECTIVE_COL in sel.columns
+            else 0.0
+        ),
+        resource_use={
+            name: round(float(sel[col].sum()), 1)
+            for name, col in RESOURCE_COLUMNS.items()
+            if col in sel.columns
+        },
     )
 
 
@@ -398,6 +490,11 @@ def solve_weighted_milp_scenario(
         "connectivity": cands[OBJECTIVE_COLS["connectivity"]].to_numpy(dtype=np.float64),
         "resilience": cands[OBJECTIVE_COLS["resilience"]].to_numpy(dtype=np.float64),
     }
+    if COMMUNITY_OBJECTIVE_COL in cands.columns:
+        obj_arrays["community"] = cands[COMMUNITY_OBJECTIVE_COL].to_numpy(dtype=np.float64)
+    unknown = set(weights) - set(obj_arrays)
+    if unknown:
+        raise KeyError(f"Unknown or unavailable objectives in weights: {sorted(unknown)}")
 
     # Normalize each objective by its positive sum so priority weights are scale-free
     score = np.zeros(n, dtype=np.float64)
@@ -482,6 +579,7 @@ def solve_minimax_balanced_scenario(
         float(constraints.max_labor_days),
         float(constraints.max_units) if constraints.max_units is not None else float(n),
     ]
+    append_extra_cap_rows(rows, l_b, u_b, cands, constraints, n_aux_vars=1)
 
     # Chebyshev regret constraints: (B_k(x) / B_k*) + t >= 1.0 for each k
     for arr, m_val in zip(obj_mats, maxima):
@@ -554,6 +652,17 @@ def run_scenarios_a_through_e(
         "scenario_d_resilience": sol_d,
         "scenario_e_balanced": sol_e,
     }
+    # Scenario F exists only when a community-supplied priority layer was attached:
+    # priorities are locally defined (e.g., by an Indigenous Nation or community
+    # assembly), never generated by dfi.
+    if COMMUNITY_OBJECTIVE_COL in cands.columns:
+        solutions["scenario_f_community"] = solve_weighted_milp_scenario(
+            cands,
+            constraints,
+            {"community": 1.0, "carbon": 1e-4, "biodiversity": 1e-4, "connectivity": 1e-4, "resilience": 1e-4},
+            scenario_id="scenario_f_community",
+            label="Scenario F — Community-Defined Priorities (locally supplied layer)",
+        )
 
     rows = []
     for s in solutions.values():
@@ -576,6 +685,8 @@ def run_scenarios_a_through_e(
                 "connectivity_pct_of_max": round(100.0 * s.connectivity_dpc / max(anchor_maxima["connectivity"], 1e-9), 1),
                 "resilience_ha_eq": s.resilience_ha_eq,
                 "resilience_pct_of_max": round(100.0 * s.resilience_ha_eq / max(anchor_maxima["resilience"], 1e-9), 1),
+                "community_priority_ha_eq": s.community_priority_ha_eq,
+                **{f"{k}_used": v for k, v in s.resource_use.items()},
                 "solve_sec": s.solve_sec,
             }
         )
@@ -696,6 +807,14 @@ def compute_nsga2_4obj_frontier(
         ]
     )
 
+    # All finite resources as one matrix: budget, land, labor + any extra caps (water, ...)
+    res_mat = np.vstack([costs, areas, labors] + [v for _, v, _ in _extra_cap_vectors(cands, constraints)])
+    res_caps = np.array(
+        [constraints.max_budget, constraints.max_area_ha, constraints.max_labor_days]
+        + [c for _, _, c in _extra_cap_vectors(cands, constraints)],
+        dtype=np.float64,
+    )
+
     # Smart feasible seeding via random simplex weights + greedy knapsack fill
     rng = np.random.default_rng(seed)
     init_pop = np.zeros((pop_size, n), dtype=bool)
@@ -703,22 +822,16 @@ def compute_nsga2_4obj_frontier(
         w = rng.dirichlet(np.ones(4))
         score_per_cost = (w @ obj_norm) / np.maximum(costs, 1.0)
         order = np.argsort(-score_per_cost)
-        c_tot = a_tot = l_tot = 0.0
+        used = np.zeros(len(res_caps), dtype=np.float64)
         target_fill = rng.uniform(0.65, 1.0)
         for u in order:
-            if (
-                c_tot + costs[u] <= constraints.max_budget * target_fill
-                and a_tot + areas[u] <= constraints.max_area_ha * target_fill
-                and l_tot + labors[u] <= constraints.max_labor_days * target_fill
-            ):
+            if np.all(used + res_mat[:, u] <= res_caps * target_fill):
                 init_pop[p_idx, u] = True
-                c_tot += costs[u]
-                a_tot += areas[u]
-                l_tot += labors[u]
+                used += res_mat[:, u]
 
     class _ForestRestorationProblem(Problem):
         def __init__(self) -> None:
-            super().__init__(n_var=n, n_obj=4, n_ieq_constr=3, xl=0, xu=1, vtype=bool)
+            super().__init__(n_var=n, n_obj=4, n_ieq_constr=len(res_caps), xl=0, xu=1, vtype=bool)
 
         def _evaluate(self, x: np.ndarray, out: dict[str, Any], *args: Any, **kwargs: Any) -> None:
             xb = x.astype(np.float64)
@@ -726,14 +839,8 @@ def compute_nsga2_4obj_frontier(
             out["F"] = np.column_stack(
                 [-(xb @ b_carb), -(xb @ b_bio), -(xb @ b_conn), -(xb @ b_res)]
             )
-            # Constraints g(x) <= 0
-            out["G"] = np.column_stack(
-                [
-                    (xb @ costs) - constraints.max_budget,
-                    (xb @ areas) - constraints.max_area_ha,
-                    (xb @ labors) - constraints.max_labor_days,
-                ]
-            )
+            # Constraints g(x) <= 0 for every finite resource
+            out["G"] = xb @ res_mat.T - res_caps
 
     algo = NSGA2(
         pop_size=pop_size,
@@ -755,11 +862,7 @@ def compute_nsga2_4obj_frontier(
     X_bin = X_opt.astype(bool)
 
     # Filter strictly feasible rows just in case
-    feas = (
-        (X_bin @ costs <= constraints.max_budget + 1e-6)
-        & (X_bin @ areas <= constraints.max_area_ha + 1e-6)
-        & (X_bin @ labors <= constraints.max_labor_days + 1e-6)
-    )
+    feas = np.all(X_bin.astype(np.float64) @ res_mat.T <= res_caps + 1e-6, axis=1)
     X_bin = X_bin[feas]
     rows = []
     for k, mask in enumerate(X_bin):
@@ -857,6 +960,7 @@ def apply_stakeholder_feedback(
         max_labor_days=float(caps.get("max_labor_days", base.max_labor_days)),
         min_units=base.min_units,
         max_units=base.max_units,
+        extra_caps={**base.extra_caps, **(caps.get("extra_caps") or {})},
     )
 
     excluded = {int(u) for u in feedback.get("excluded_unit_ids", []) or []}
@@ -872,6 +976,8 @@ def apply_stakeholder_feedback(
 
     raw_w = feedback.get("objective_weights", {}) or {}
     weights = {k: max(0.0, float(raw_w.get(k, 0.25))) for k in OBJECTIVE_COLS}
+    if float(raw_w.get("community", 0.0)) > 0 and COMMUNITY_OBJECTIVE_COL in out.columns:
+        weights["community"] = float(raw_w["community"])
     total = sum(weights.values())
     weights = {k: (v / total if total > 0 else 0.25) for k, v in weights.items()}
 
@@ -923,6 +1029,13 @@ def save_optimization_artifacts(
     )
     payload = {"constraints": asdict(constraints), **summary_payload}
     write_json(summary_path, payload)
+    log_experiment(
+        out_dir,
+        "phase5_restoration_optimizer",
+        params={"constraints": asdict(constraints), **{k: summary_payload.get(k) for k in ("connectivity_guild", "regional_forest_agb_mg_per_ha", "stakeholder_feedback")}},
+        metrics={"scenarios": summary_payload.get("scenarios_a_to_e")},
+        artifacts=[cands_path, scen_path, summary_path],
+    )
 
     return {
         "candidates": cands_path,

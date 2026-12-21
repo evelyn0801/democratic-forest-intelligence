@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from dfi.ecology import compute_morans_i
 from dfi.models import make_cv_splits
-from dfi.utils import write_json
+from dfi.utils import log_experiment, write_json
 
 # Strictly non-SAR optical + terrain patch channels (zero target leakage)
 PATCH_OPTICAL_BANDS: tuple[str, ...] = ("B02", "B03", "B04", "B08", "B11", "B12", "ndvi", "ndmi", "nbr")
@@ -590,4 +590,11 @@ def save_deep_ml_artifacts(
 
     predictions_gdf.to_parquet(pred_path)
     write_json(bench_path, benchmark_payload)
+    log_experiment(
+        out_dir,
+        "phase3_deep_learning",
+        params={k: v for k, v in benchmark_payload.items() if k != "metrics"},
+        metrics={"metrics": benchmark_payload.get("metrics")},
+        artifacts=[pred_path, bench_path],
+    )
     return {"predictions": pred_path, "benchmark": bench_path}

@@ -57,7 +57,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from dfi.ecology import compute_morans_i
-from dfi.utils import write_json
+from dfi.utils import log_experiment, write_json
 
 # Explicitly banned identifier/coordinate/leakage columns that must NEVER enter X
 FORBIDDEN_FEATURE_COLS: frozenset[str] = frozenset(
@@ -1130,4 +1130,11 @@ def save_classical_ml_artifacts(
 
     predictions_gdf.to_parquet(pred_path)
     write_json(bench_path, benchmark_payload)
+    log_experiment(
+        out_dir,
+        "phase2_classical_ml",
+        params={k: benchmark_payload.get(k) for k in ("primary_task", "spatial_buffer_m", "uq_alpha", "feature_cols")},
+        metrics={"leakage_audit": benchmark_payload.get("leakage_audit"), "cqr": benchmark_payload.get("cqr_summary")},
+        artifacts=[pred_path, bench_path],
+    )
     return {"predictions": pred_path, "benchmark": bench_path}

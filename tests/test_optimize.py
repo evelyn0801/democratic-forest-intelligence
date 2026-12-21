@@ -186,3 +186,32 @@ def test_resource_caps_scale_with_any_landscape() -> None:
     agb, basis = calibrate_mature_forest_agb(tropical)
     assert agb > 300.0 and basis.startswith("chloris")  # no longer capped at temperate 220
     assert calibrate_mature_forest_agb(None)[0] == 110.0
+
+
+def test_extra_resource_caps_and_community_scenario_f() -> None:
+    from dfi.optimize import COMMUNITY_OBJECTIVE_COL, ResourceConstraints
+
+    raw = _synthetic_candidates_with_tradeoffs(n=40)
+    # A community-supplied priority layer (attached via dfi.local_layers in practice)
+    raw["local_community_priorities_priority"] = np.where(raw["unit_id"] % 5 == 0, 5.0, 1.0)
+    cands = build_candidate_optimization_table(
+        raw, community_priority_col="local_community_priorities_priority"
+    )
+    assert {"unit_water_m3", "unit_seedlings", COMMUNITY_OBJECTIVE_COL}.issubset(cands.columns)
+
+    caps = ResourceConstraints(
+        max_budget=180_000.0,
+        max_area_ha=50.0,
+        max_labor_days=750.0,
+        extra_caps={"water_m3": 250.0, "seedlings": 30_000.0},
+    )
+    solutions, summary, jaccard = run_scenarios_a_through_e(cands, caps)
+    assert "scenario_f_community" in solutions and jaccard.shape == (6, 6)
+    assert (summary["water_m3_used"] <= 250.0 + 1e-6).all()
+    assert (summary["seedlings_used"] <= 30_000.0 + 1e-6).all()
+    f = solutions["scenario_f_community"]
+    assert all(f.community_priority_ha_eq >= s.community_priority_ha_eq - 1e-9 for s in solutions.values())
+
+    # Without a community layer there is no Scenario F (dfi never invents community priorities)
+    plain, _, _ = run_scenarios_a_through_e(build_candidate_optimization_table(raw), caps)
+    assert "scenario_f_community" not in plain

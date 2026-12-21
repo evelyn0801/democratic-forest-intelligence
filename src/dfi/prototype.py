@@ -48,7 +48,13 @@ from dfi.governance import (
     evaluate_ocap_care_readiness,
     solve_governance_regime,
 )
-from dfi.optimize import FEEDBACK_SCHEMA, OBJECTIVE_COLS, ResourceConstraints
+from dfi.optimize import (
+    COMMUNITY_OBJECTIVE_COL,
+    FEEDBACK_SCHEMA,
+    OBJECTIVE_COLS,
+    ResourceConstraints,
+    append_extra_cap_rows,
+)
 from dfi.utils import milp_solution_status, to_jsonable, write_json
 
 REGIME_BY_ID: dict[str, RegimeSpec] = {s.regime_id: s for s in DEFAULT_REGIME_SPECS}
@@ -93,6 +99,10 @@ class StakeholderPreferences:
     apply_fpic_sovereignty_mask: bool = False
     exclude_grassland_dominant_units: bool = False
     compute_region: str | None = None
+    #: Weight on community-defined priorities (only used when a community layer is attached)
+    w_community: float = 0.0
+    #: Extra finite resource caps, e.g. ``{"water_m3": 2500.0, "seedlings": 400_000}``
+    extra_caps: dict[str, float] = field(default_factory=dict)
 
     def normalized_weights(self) -> dict[str, float]:
         raw = {
@@ -101,9 +111,11 @@ class StakeholderPreferences:
             "connectivity": max(0.0, float(self.w_connectivity)),
             "resilience": max(0.0, float(self.w_resilience)),
         }
+        if float(self.w_community) > 0:
+            raw["community"] = float(self.w_community)
         total = sum(raw.values())
         if total <= 1e-12:
-            return {k: 0.25 for k in raw}
+            return {k: 0.25 for k in OBJECTIVE_COLS}
         return {k: v / total for k, v in raw.items()}
 
 
@@ -351,7 +363,9 @@ def build_assumptions_statement(
         "weighted_preferences": (
             f"stakeholder-weighted priorities (Carbon {w['carbon']:.0%}, "
             f"Biodiversity {w['biodiversity']:.0%}, Connectivity {w['connectivity']:.0%}, "
-            f"Resilience {w['resilience']:.0%})"
+            f"Resilience {w['resilience']:.0%}"
+            + (f", Community-defined {w['community']:.0%}" if "community" in w else "")
+            + ")"
         ),
         "minimax_balanced": "exact Augmented Minimax Chebyshev parity across all 4 ecological objectives",
         "regime_default": f"canonical institutional objective of {spec.label}",
@@ -392,7 +406,9 @@ def build_assumptions_statement(
         f"'{spec.label}' (discount rate {spec.discount_rate:.1%}, daily wage ${spec.daily_wage:.0f}, "
         f"{spec.public_funding_share:.0%} public financing, {spec.local_retention_share:.0%} local wage retention), "
         f"resource caps (Budget <= ${prefs.max_budget:,.0f}, Area <= {prefs.max_area_ha:,.0f} ha, "
-        f"Labor <= {prefs.max_labor_days:,.0f} days), carbon price ${prefs.carbon_price_per_tco2e:.0f}/tCO2e, "
+        f"Labor <= {prefs.max_labor_days:,.0f} days"
+        + "".join(f", {k} <= {v:,.0f}" for k, v in prefs.extra_caps.items())
+        + f"), carbon price ${prefs.carbon_price_per_tco2e:.0f}/tCO2e, "
         f"{strat_desc}, {carbon_mode}, {equity_clause}, {fpic_clause}{grass_clause} — "
         f"this strategy produces {result.n_units_selected} selected restoration units ({result.total_area_ha:.1f} ha), "
         f"predicted 30-yr carbon of {result.carbon_tco2e_mid:,.0f} tCO2e "
@@ -456,6 +472,7 @@ def _solve_custom_minimax(
         a_rows.append(row_card)
         lbs.append(float(constraints.min_units))
         ubs.append(float(n))
+        append_extra_cap_rows(a_rows, lbs, ubs, cands, constraints, n_aux_vars=1)
 
         for obj_key, col in obj_col_map.items():
             row = np.zeros(n_vars, dtype=np.float64)
@@ -567,6 +584,7 @@ def reoptimize_from_stakeholder_preferences(
         max_budget=float(prefs.max_budget),
         max_area_ha=float(prefs.max_area_ha),
         max_labor_days=float(prefs.max_labor_days),
+        extra_caps=dict(prefs.extra_caps),
     )
     gov_params = GovernanceParams(
         carbon_price_per_tco2e=float(prefs.carbon_price_per_tco2e),
@@ -624,6 +642,15 @@ def reoptimize_from_stakeholder_preferences(
             + weights["resilience"]
             * (sub_cands["b_resilience_ha_eq"].to_numpy(dtype=np.float64) / bundle.eco_maxima["resilience"])
         )
+        if weights.get("community", 0.0) > 0:
+            if COMMUNITY_OBJECTIVE_COL not in sub_cands.columns:
+                raise ValueError(
+                    "w_community > 0 requires a community-supplied priority layer "
+                    "(attach it in Notebook 01 and rebuild candidates in Notebook 05)."
+                )
+            comm = sub_cands[COMMUNITY_OBJECTIVE_COL].to_numpy(dtype=np.float64)
+            # Scale-free: community total relative to a 20% landscape share, like other regimes
+            score = score + weights["community"] * comm / max(0.2 * float(np.maximum(comm, 0).sum()), 1e-9)
 
         # If Market Allocation is chosen with weighted preferences, honor its NPV viability screen
         ub_vars = None
@@ -648,6 +675,7 @@ def reoptimize_from_stakeholder_preferences(
                 float(constraints.max_labor_days),
                 float(n_sub),
             ]
+            append_extra_cap_rows(base_a, base_lb, base_ub, sub_cands, constraints)
 
             a_rows = list(base_a)
             lbs = list(base_lb)
@@ -745,6 +773,54 @@ def reoptimize_from_stakeholder_preferences(
         assumptions_statement=statement,
         compute_tag=compute_tag,
     )
+
+
+#: File (JSON Lines) collecting anonymous participatory-evaluation responses per study area
+EVALUATION_FILENAME = "participatory_evaluations.jsonl"
+
+#: Phase VI participatory-testing instrument: 5-point Likert items (1 = strongly disagree,
+#: 5 = strongly agree). Items marked ``reverse`` are worded so that agreement signals a
+#: problem (technocratic bias); they are reverse-scored in the summary.
+PARTICIPATORY_EVALUATION_ITEMS: tuple[dict[str, Any], ...] = (
+    {"id": "transparency", "text": "I can see which assumptions produced each scenario.", "reverse": False},
+    {"id": "uncertainty", "text": "I understand how uncertain the predictions are.", "reverse": False},
+    {"id": "tradeoffs", "text": "The prototype made the trade-offs between priorities clear.", "reverse": False},
+    {"id": "own_values", "text": "I could express the priorities that matter to my community.", "reverse": False},
+    {"id": "authority", "text": "The tool seemed to tell us what the right answer is.", "reverse": True},
+    {"id": "hidden_values", "text": "Important values were missing or hidden inside the model.", "reverse": True},
+    {"id": "compute_cost", "text": "I understood what computing resources the analysis required.", "reverse": False},
+    {"id": "trust", "text": "I would trust this tool to inform (not make) a public decision.", "reverse": False},
+)
+
+
+def summarize_participatory_evaluations(records: list[dict[str, Any]]) -> pd.DataFrame:
+    """Aggregate Likert responses per item (and per participant role) for the thesis report.
+
+    Reports n, mean, and the share of favorable answers after reverse-scoring
+    the technocratic-bias items, so higher always means *better* for democratic
+    deliberation.
+    """
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        for item in PARTICIPATORY_EVALUATION_ITEMS:
+            val = (rec.get("responses") or {}).get(item["id"])
+            if val is None:
+                continue
+            score = float(val)
+            if item["reverse"]:
+                score = 6.0 - score
+            rows.append({"item": item["id"], "role": rec.get("participant_role", "unspecified"), "score": score})
+    if not rows:
+        return pd.DataFrame(columns=["item", "role", "n", "mean_score", "favorable_share"])
+    df = pd.DataFrame(rows)
+    out = (
+        df.groupby(["item", "role"])["score"]
+        .agg(n="count", mean_score="mean", favorable_share=lambda x: float((x >= 4).mean()))
+        .reset_index()
+    )
+    out["mean_score"] = out["mean_score"].round(2)
+    out["favorable_share"] = out["favorable_share"].round(3)
+    return out
 
 
 class DeliberationSession:
@@ -916,6 +992,7 @@ class DeliberationSession:
                     "max_budget": prefs.max_budget,
                     "max_area_ha": prefs.max_area_ha,
                     "max_labor_days": prefs.max_labor_days,
+                    "extra_caps": dict(prefs.extra_caps),
                 },
                 "carbon_price_per_tco2e": prefs.carbon_price_per_tco2e,
                 "carbon_mode": (
@@ -944,6 +1021,53 @@ class DeliberationSession:
         """Write :meth:`export_feedback_constraints` to ``<study_dir>/stakeholder_feedback.json``."""
         target = Path(path) if path else self.bundle.study_dir / FEEDBACK_FILENAME
         return write_json(target, self.export_feedback_constraints(proposal_name))
+
+    def record_participant_evaluation(
+        self,
+        responses: dict[str, int],
+        participant_role: str = "unspecified",
+        comments: str = "",
+        proposal_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Store one anonymous participatory-testing response (Phase VI).
+
+        ``responses`` maps :data:`PARTICIPATORY_EVALUATION_ITEMS` ids to 1-5
+        Likert scores. No names or contact details are collected; the role is a
+        self-described category (e.g., "resident", "conservation authority",
+        "union member"). Records are appended to
+        ``<study_dir>/participatory_evaluations.jsonl``. Human-participant
+        research requires research-ethics-board approval before use.
+        """
+        valid_ids = {item["id"] for item in PARTICIPATORY_EVALUATION_ITEMS}
+        unknown = set(responses) - valid_ids
+        if unknown:
+            raise KeyError(f"Unknown evaluation items: {sorted(unknown)}")
+        for key, val in responses.items():
+            if int(val) != val or not 1 <= int(val) <= 5:
+                raise ValueError(f"Item {key!r} must be an integer Likert score 1-5, got {val!r}.")
+        record = to_jsonable(
+            {
+                "study_id": self.bundle.cfg.id,
+                "timestamp_utc": pd.Timestamp.now(tz="UTC").isoformat(),
+                "participant_role": str(participant_role).strip() or "unspecified",
+                "proposal_name": proposal_name,
+                "responses": {k: int(v) for k, v in responses.items()},
+                "comments": str(comments).strip(),
+                "n_proposals_viewed": len(self.proposals),
+            }
+        )
+        path = self.bundle.study_dir / EVALUATION_FILENAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+        return record
+
+    def load_participant_evaluations(self) -> list[dict[str, Any]]:
+        """Read all participatory-evaluation records for this study area."""
+        path = self.bundle.study_dir / EVALUATION_FILENAME
+        if not path.exists():
+            return []
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
     def export_briefing_json(self) -> str:
         payload = {

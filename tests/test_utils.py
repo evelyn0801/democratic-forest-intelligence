@@ -43,3 +43,15 @@ def test_milp_status_mapping_is_honest() -> None:
     assert milp_solution_status(SimpleNamespace(x=np.ones(2), status=1)) == "time_limit_feasible"
     assert milp_solution_status(SimpleNamespace(x=np.ones(2), status=2)) is None
     assert milp_solution_status(SimpleNamespace(x=None, status=0)) is None
+
+
+def test_experiment_log_records_provenance(tmp_path: Path) -> None:
+    from dfi.utils import log_experiment, read_experiment_log
+
+    log_experiment(tmp_path, "phase_x", params={"seed": np.int64(42)}, metrics={"r2": float("nan")})
+    log_experiment(tmp_path, "phase_x", params={"seed": 42}, artifacts=[tmp_path / "a.json"])
+    records = read_experiment_log(tmp_path)
+    assert [r["stage"] for r in records] == ["phase_x", "phase_x"]
+    assert records[0]["params_sha256"] == records[1]["params_sha256"]  # same settings
+    assert records[0]["metrics"]["r2"] is None and records[1]["artifacts"] == ["a.json"]
+    assert records[0]["dfi_version"] and "numpy" in records[0]["packages"]

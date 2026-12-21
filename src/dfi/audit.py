@@ -17,7 +17,7 @@ from scipy.stats import mannwhitneyu
 from shapely.geometry import Point
 
 from dfi.config import WORLDCOVER_CLASSES, StudyAreaConfig
-from dfi.utils import write_json
+from dfi.utils import log_experiment, write_json
 
 
 def summarize_worldcover(
@@ -249,4 +249,5 @@ def save_audit_summary(
         "audit": _clean(summary_payload),
     }
     write_json(out_path, full_doc)
+    log_experiment(out_dir, "phase0_data_audit", params=cfg.to_dict(), artifacts=[out_path])
     return out_path

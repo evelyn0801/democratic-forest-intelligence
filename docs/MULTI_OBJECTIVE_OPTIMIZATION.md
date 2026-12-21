@@ -19,6 +19,8 @@ $$B(x) = \left(B_{\text{carbon}}(x),\; B_{\text{biodiversity}}(x),\; B_{\text{co
 
 $$\sum_i c_i x_i \le C_{\max}, \qquad \sum_i a_i x_i \le L_{\max}, \qquad \sum_i \ell_i x_i \le \text{Labor}_{\max}$$
 
+Additional finite resources can be capped through `ResourceConstraints.extra_caps` — first-year establishment water ($\sum_i w_i x_i \le W_{\max}$, `water_m3`) and planting stock (`seedlings`) — and are enforced identically by every solver. Default per-hectare water and seedling needs are documented, overridable assumptions in `DEFAULT_PATHWAY_ECONOMICS`. Computational energy, water, and carbon limits on the *predictive models* ($E_{\max}$, $W_{\max}$, $C_{\max}$) are handled in Layer 3 by `select_model_under_resource_caps`.
+
 Unit costs $c_i$ and crew labor $\ell_i$ vary realistically by intervention pathway (`assisted_natural_regeneration`, `degraded_forest_recovery`, `riparian_buffer_restoration`, `active_corridor_reconnection`).
 
 ## 4. Solvers & Robustness Audits
@@ -43,3 +45,11 @@ A proposal deliberated in Notebook 07 or `app.py` can be exported as
 upstream exclusions (FPIC/sovereignty, grassland precaution), deliberated budget/area/labor
 caps, risk posture (CQR lower-bound carbon), and objective weights — and Notebook 05
 recomputes all scenarios and frontiers under them (`APPLY_STAKEHOLDER_FEEDBACK = True`).
+
+## 7. Scenario F — Community-Defined Priorities
+
+When a community-supplied layer is attached (`dfi.local_layers`, e.g., priorities defined by an
+Indigenous Nation or a community assembly) and named via `community_priority_col`, a fifth,
+separate objective `b_community_priority_ha_eq` and **Scenario F** appear. `dfi` never invents
+these priorities: without such a layer, Scenario F does not exist. Sovereign authority over land
+remains an upstream consent boundary (FPIC masks), not an objective.

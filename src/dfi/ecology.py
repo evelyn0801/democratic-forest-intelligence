@@ -30,7 +30,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 
 from dfi.config import StudyAreaConfig
-from dfi.utils import write_json
+from dfi.utils import log_experiment, write_json
 
 # Landscape movement resistance weights by ESA WorldCover class (1 = lowest cost).
 # Higher values represent greater movement friction for forest-dependent species.
@@ -1059,6 +1059,13 @@ def save_ecology_baseline(
     if len(patches_gdf) > 0:
         patches_gdf.to_parquet(patches_path)
     write_json(summary_path, summary_payload)
+    log_experiment(
+        out_dir,
+        "phase1_spatial_features",
+        params={"config": cfg.to_dict(), "spatial_cv": summary_payload.get("spatial_cv")},
+        metrics={k: summary_payload.get(k) for k in ("n_units", "n_candidate_units", "total_restorable_ha")},
+        artifacts=[units_path, summary_path],
+    )
 
     return {
         "planning_units": units_path,

@@ -52,6 +52,10 @@ Every automatic value can still be overridden in the notebook forms (set a non-z
 
 Presets ship inside the package (`src/dfi/presets/study_areas.yaml`), so `pip install git+https://github.com/evelyn0801/democratic-forest-intelligence` works in Colab without a repository checkout. Institutions can point the `DFI_PRESETS_PATH` environment variable at their own presets file.
 
+### Bring Your Own Local Data
+
+Global layers make every area runnable; local layers make results decision-ready. In Notebook 00 set `LOCAL_LAYERS_JSON` (stored as `StudyAreaConfig.optional_local_layers`) to attach any vector files — e.g., Region of Waterloo managed forest tracts and environmentally sensitive policy areas, a municipal tree inventory, land-tenure layers, or priorities defined by an Indigenous Nation or community assembly (`"path.gpkg::attribute"`). Notebook 01 summarizes them per planning unit (`local_<key>_*` columns), and a community-supplied priority column adds **Scenario F — Community-Defined Priorities** in Notebook 05.
+
 ## The 6-Layer Architecture & Notebook Roadmap
 
 Every notebook follows the mandatory scientific structure:
@@ -107,6 +111,12 @@ pytest
 ```
 
 Continuous integration runs lint, the notebook checks, the full test suite on Python 3.10 and 3.12, and an install-from-wheel check that the packaged presets resolve.
+
+## Plan Alignment, Tracking & Evaluation
+
+- [docs/PLAN_ALIGNMENT.md](docs/PLAN_ALIGNMENT.md) maps every requirement of the thesis blueprint and execution plans to the code that implements it.
+- Every phase appends a provenance record (code version, git commit, packages, parameters, key metrics) to `data/processed/<study_id>/experiment_log.jsonl`.
+- Phase VI participatory testing is built in: the *Participatory Evaluation* tab in `app.py` records anonymous Likert responses on transparency, uncertainty, and technocratic bias (obtain research-ethics approval before use with participants).
 
 ## Ecological & Governance Guardrails
 

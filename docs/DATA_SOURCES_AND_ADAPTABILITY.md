@@ -33,3 +33,14 @@ Any user can adapt the full pipeline to any forest landscape on Earth by modifyi
 2. **`waterloo_grand_river`:** Fragmented Carolinian–Mixedwood corridor along the Grand River watershed in Southern Ontario.
 3. **`cascadia_mckenzie_fire`:** Post-wildfire temperate coniferous forest recovery benchmark (2020 Holiday Farm Fire zone, Oregon, USA).
 4. **`atlantic_forest_serra_do_mar`:** Fragmented tropical/subtropical Mata Atlântica biodiversity hotspot (Brazil — Southern Hemisphere seasonal testbed).
+
+## Local Data Overlays (Any Study Area)
+
+`StudyAreaConfig.optional_local_layers` maps a short key to a vector file (`"path"` or
+`"path::attribute"`). `dfi.local_layers.attach_local_layers()` summarizes each layer per planning
+unit: polygons → coverage fraction plus area-weighted (numeric) or dominant (categorical)
+attribute; lines → length density (m/ha); points → counts and density (e.g., individual trees).
+Examples: Region of Waterloo managed forest tracts and environmentally sensitive policy areas,
+municipal tree inventories, Ontario natural-heritage layers, land tenure, or community-defined
+priorities. Local layers are context for analysis and optimization; they are not ML predictors,
+so they cannot leak into model evaluation.

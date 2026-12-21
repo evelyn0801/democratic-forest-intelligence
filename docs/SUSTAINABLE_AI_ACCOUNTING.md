@@ -9,6 +9,7 @@ Every model family evaluated on buffered spatial splits is audited across four p
 1. **Facility Electricity ($E_{\text{total}}$, Wh):**
    $$E_{\text{total}} = \text{PUE} \cdot \left(P_{\text{CPU}} + P_{\text{RAM}} + P_{\text{GPU}}\right) \cdot \frac{t_{\text{wall}}}{3600}$$
    - On NVIDIA GPU runtimes (e.g., Google Colab T4/L4), `pynvml` power readings are **sampled continuously** by a background thread during each profiled run and time-averaged (`±10–15%` uncertainty).
+   - With the `[sustainability]` extra installed, `profile_callable(..., use_codecarbon=True)` also measures each run with **CodeCarbon** as an independent cross-check of the TDP-based model (offline grid factors via `COMPUTE_REGION_ISO3`).
    - Peak resident memory (`peak_rss_gb`) is also sampled during the run, so transient allocations inside `fit()` are captured rather than only before/after snapshots.
    - On virtualized CPUs where hardware RAPL counters are blocked, active CPU wattage is modeled transparently from process CPU utilization (`psutil`) between idle and TDP power with explicit `0.7×–1.4×` uncertainty bounds.
 2. **Operational Electricity Carbon ($C_{\text{op}}$, gCO₂e):** Facility kWh multiplied by regional grid carbon intensity (`low / mid / high` gCO₂e/kWh across 7 grid profiles from `CA-QC` hydro to `CLOUD-US-EAST` and `GLOBAL-AVG`).

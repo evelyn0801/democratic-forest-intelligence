@@ -30,7 +30,7 @@ import pandas as pd
 import psutil
 
 from dfi.config import COMPUTE_REGIONS
-from dfi.utils import write_json
+from dfi.utils import log_experiment, write_json
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,55 @@ class RunTelemetry:
     peak_rss_gb: float
     gpu_watts_direct: float | None
     measurement_method: str
+    #: Independent cross-check from the CodeCarbon tracker (None when not requested/available)
+    codecarbon_energy_kwh: float | None = None
+    codecarbon_emissions_kg: float | None = None
+
+
+#: ISO-3166 alpha-3 country used by CodeCarbon's offline grid factors for each compute region
+COMPUTE_REGION_ISO3: dict[str, str | None] = {
+    "CA-ON": "CAN",
+    "CA-QC": "CAN",
+    "US-NW": "USA",
+    "CLOUD-US-EAST": "USA",
+    "BR": "BRA",
+    "EU-AVG": None,
+    "GLOBAL-AVG": None,
+}
+
+
+def _start_codecarbon(country_iso3: str | None) -> Any | None:
+    """Start a CodeCarbon tracker if the optional package is installed (else ``None``)."""
+    try:
+        if country_iso3:
+            from codecarbon import OfflineEmissionsTracker
+
+            tracker = OfflineEmissionsTracker(
+                country_iso_code=country_iso3, save_to_file=False, log_level="error"
+            )
+        else:
+            from codecarbon import EmissionsTracker
+
+            tracker = EmissionsTracker(save_to_file=False, log_level="error")
+        tracker.start()
+        return tracker
+    except Exception:  # noqa: BLE001 - optional instrumentation must never break a run
+        return None
+
+
+def _stop_codecarbon(tracker: Any | None) -> tuple[float | None, float | None]:
+    if tracker is None:
+        return None, None
+    try:
+        emissions_kg = tracker.stop()
+        data = getattr(tracker, "final_emissions_data", None)
+        energy_kwh = getattr(data, "energy_consumed", None)
+        return (
+            float(energy_kwh) if energy_kwh is not None else None,
+            float(emissions_kg) if emissions_kg is not None else None,
+        )
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 def _read_gpu_power_watts() -> float | None:
@@ -154,6 +203,8 @@ def profile_callable(
     fn: Callable[..., Any],
     *args: Any,
     sample_interval_sec: float = 0.05,
+    use_codecarbon: bool = False,
+    codecarbon_country_iso3: str | None = None,
     **kwargs: Any,
 ) -> tuple[Any, RunTelemetry]:
     """Execute ``fn(*args, **kwargs)`` while measuring wall time, CPU time, RAM, and GPU W.
@@ -161,11 +212,18 @@ def profile_callable(
     A background thread samples resident memory (true peak RSS during the run)
     and, when ``pynvml`` is available, GPU board power so ``gpu_watts_direct``
     is a time average rather than two instantaneous readings.
+
+    With ``use_codecarbon=True`` (and the optional ``codecarbon`` package
+    installed, ``pip install -e ".[sustainability]"``) the run is also measured
+    by CodeCarbon as an independent cross-check of the TDP-based model; pass
+    ``codecarbon_country_iso3`` (see :data:`COMPUTE_REGION_ISO3`) for offline
+    grid factors.
     """
     proc = psutil.Process(os.getpid())
     n_cores = max(1, os.cpu_count() or 1)
 
     sampler = _TelemetrySampler(proc, interval_sec=sample_interval_sec)
+    tracker = _start_codecarbon(codecarbon_country_iso3) if use_codecarbon else None
     cpu_before = proc.cpu_times()
     sampler.start()
 
@@ -175,6 +233,7 @@ def profile_callable(
     finally:
         wall_sec = max(time.perf_counter() - t0, 1e-6)
         sampler.stop()
+        cc_kwh, cc_kg = _stop_codecarbon(tracker)
     cpu_after = proc.cpu_times()
 
     cpu_sec = max(
@@ -198,7 +257,9 @@ def profile_callable(
         active_cpu_fraction=round(active_frac, 4),
         peak_rss_gb=round(peak_rss_gb, 4),
         gpu_watts_direct=round(gpu_w, 2) if gpu_w is not None else None,
-        measurement_method=method,
+        measurement_method=method + ("+codecarbon" if cc_kwh is not None else ""),
+        codecarbon_energy_kwh=cc_kwh,
+        codecarbon_emissions_kg=cc_kg,
     )
     return result, telemetry
 
@@ -602,6 +663,13 @@ def save_footprint_artifacts(
     regional_df.to_csv(regional_path, index=False)
     scale_df.to_csv(scale_path, index=False)
     write_json(summary_path, summary_payload)
+    log_experiment(
+        out_dir,
+        "phase4_sustainable_ai_audit",
+        params={k: summary_payload.get(k) for k in ("compute_region", "hardware_profile")},
+        metrics={"model_cost_tags": summary_payload.get("model_cost_tags")},
+        artifacts=[table_path, summary_path],
+    )
 
     return {
         "footprint_table": table_path,

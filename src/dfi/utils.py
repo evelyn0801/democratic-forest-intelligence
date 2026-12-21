@@ -78,3 +78,111 @@ def milp_solution_status(res: Any) -> str | None:
     if status == MILP_STATUS_LIMIT_REACHED:
         return "time_limit_feasible"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Lightweight experiment tracking (reproducibility stack)
+# ---------------------------------------------------------------------------
+
+EXPERIMENT_LOG_FILENAME = "experiment_log.jsonl"
+_TRACKED_PACKAGES = (
+    "numpy", "pandas", "scipy", "scikit-learn", "lightgbm", "torch", "pymoo",
+    "geopandas", "shapely", "rasterio", "xarray", "stackstac", "pystac-client",
+)
+
+
+def _package_versions() -> dict[str, str]:
+    from importlib import metadata
+
+    versions: dict[str, str] = {}
+    for pkg in _TRACKED_PACKAGES:
+        try:
+            versions[pkg] = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
+def _git_commit() -> str | None:
+    """Return the current git commit of the dfi checkout, if available (never raises)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def run_provenance(stage: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Describe *how* an artifact was produced: code version, environment, parameters.
+
+    ``params_sha256`` fingerprints the (JSON-normalized) parameters so two runs
+    with identical settings are recognizable in the experiment log.
+    """
+    import hashlib
+    import platform
+    from datetime import datetime, timezone
+
+    try:
+        from dfi import __version__ as dfi_version
+    except ImportError:  # pragma: no cover - during partial installs
+        dfi_version = "unknown"
+    clean = to_jsonable(params or {})
+    digest = hashlib.sha256(json.dumps(clean, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "stage": stage,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "dfi_version": dfi_version,
+        "git_commit": _git_commit(),
+        "python": platform.python_version(),
+        "platform": platform.platform(terse=True),
+        "packages": _package_versions(),
+        "params_sha256": digest[:16],
+        "params": clean,
+    }
+
+
+def log_experiment(
+    study_dir: str | Path,
+    stage: str,
+    params: dict[str, Any] | None = None,
+    metrics: dict[str, Any] | None = None,
+    artifacts: list[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Append one run record to ``<study_dir>/experiment_log.jsonl`` and return it.
+
+    Every Phase 0-7 ``save_*`` function calls this, so each study area keeps a
+    chronological, machine-readable record of which code, environment, and
+    settings produced which artifacts.
+    """
+    record = run_provenance(stage, params)
+    record["metrics"] = to_jsonable(metrics or {})
+    record["artifacts"] = [Path(a).name for a in (artifacts or [])]
+    log_path = Path(study_dir) / EXPERIMENT_LOG_FILENAME
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, allow_nan=False) + "\n")
+    except OSError as exc:  # tracking must never break an analysis save
+        import warnings
+
+        warnings.warn(f"Could not append to {log_path}: {exc}", UserWarning, stacklevel=2)
+    return record
+
+
+def read_experiment_log(study_dir: str | Path) -> list[dict[str, Any]]:
+    """Read all run records for a study area (oldest first)."""
+    log_path = Path(study_dir) / EXPERIMENT_LOG_FILENAME
+    if not log_path.exists():
+        return []
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
