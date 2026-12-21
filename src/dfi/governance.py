@@ -97,6 +97,11 @@ REGIME_ROLES: dict[str, str] = {
     "comparison": "Comparison only: profit-driven allocation, modelled for contrast, not recommended",
 }
 
+def regime_display_label(spec: RegimeSpec) -> str:
+    """Regime label for menus and legends, marking comparison-only regimes."""
+    return f"{spec.label} (comparison)" if spec.analytical_role == "comparison" else spec.label
+
+
 DEFAULT_REGIME_SPECS: tuple[RegimeSpec, ...] = (
     RegimeSpec(
         regime_id="1_market_allocation",

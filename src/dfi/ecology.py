@@ -30,6 +30,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 
 from dfi.config import StudyAreaConfig
+from dfi.local_layers import open_habitat_coverage
 from dfi.utils import log_experiment, write_json
 
 # Landscape movement resistance weights by ESA WorldCover class (1 = lowest cost).
@@ -56,6 +57,7 @@ PATHWAY_COLORS: dict[str, str] = {
     "active_corridor_reconnection": "#f57c00",
     "policy_gated_open_or_crop": "#ce93d8",
     "excluded_non_forest_ecosystem": "#78909c",
+    "protected_open_habitat": "#a1887f",
     "sovereignty_boundary": "#6d4c41",
 }
 
@@ -490,11 +492,15 @@ def classify_restoration_pathways(
 ) -> gpd.GeoDataFrame:
     """Assign each planning unit an ecologically differentiated restoration pathway.
 
-    Replaces naive binary "plant trees everywhere" logic with eight transparent
-    categories respecting non-forest ecosystems, riparian hydrology, seed-source
+    Replaces naive binary "plant trees everywhere" logic with nine transparent
+    categories respecting non-forest ecosystems, mapped open habitats
+    (``cfg.protected_open_habitat_layers``), riparian hydrology, seed-source
     proximity, disturbance state, policy toggles, and sovereignty masks.
     """
     gdf = units_gdf.copy()
+    open_cov = open_habitat_coverage(gdf, cfg)
+    gdf["open_habitat_frac"] = np.round(open_cov, 4)
+    open_protected = open_cov >= float(cfg.open_habitat_min_frac)
     valid_twi = gdf["twi_mean"].dropna()
     if len(valid_twi) > 0 and float(valid_twi.std()) > 1e-6:
         twi_high = max(float(np.nanpercentile(valid_twi, 85)), 8.0)
@@ -508,7 +514,7 @@ def classify_restoration_pathways(
     pathways: list[str] = []
     restorable_ha: list[float] = []
 
-    for row in gdf.itertuples(index=False):
+    for i, row in enumerate(gdf.itertuples(index=False)):
         wet_or_water = row.wetland_frac + row.water_frac
         built = row.built_frac
         forest = row.forest_frac
@@ -529,6 +535,11 @@ def classify_restoration_pathways(
 
         if row.sovereignty_excluded:
             p = "sovereignty_boundary"
+            r_frac = 0.0
+        elif open_protected[i]:
+            # Mapped open habitat (alvar, barren, prairie, open-habitat species at risk):
+            # planting trees here would destroy the habitat, so it is never a candidate.
+            p = "protected_open_habitat"
             r_frac = 0.0
         elif wet_or_water >= 0.35 or built >= 0.40:
             p = "excluded_non_forest_ecosystem"

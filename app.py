@@ -27,7 +27,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from dfi.config import COMPUTE_REGIONS, get_active_study
-from dfi.governance import DEFAULT_REGIME_SPECS
+from dfi.governance import DEFAULT_REGIME_SPECS, regime_display_label
 from dfi.prototype import (
     PARTICIPATORY_EVALUATION_ITEMS,
     REGIME_BY_ID,
@@ -99,7 +99,8 @@ def main() -> None:
             "Governance Hypothesis",
             regime_options,
             index=5,
-            format_func=lambda rid: REGIME_BY_ID[rid].label,
+            format_func=lambda rid: regime_display_label(REGIME_BY_ID[rid]),
+            help="Market and Regulated Market are profit-driven comparison regimes, not recommendations.",
         )
         strategy = st.radio(
             "Decision Rule",
@@ -251,7 +252,7 @@ def main() -> None:
                 "Compare Spatial Footprint Against",
                 [s.regime_id for s in DEFAULT_REGIME_SPECS],
                 index=0,
-                format_func=lambda rid: REGIME_BY_ID[rid].label,
+                format_func=lambda rid: regime_display_label(REGIME_BY_ID[rid]),
             )
             st.markdown("#### Governance Institutional Profile")
             st.write(proposal.regime_spec.institutional_summary)

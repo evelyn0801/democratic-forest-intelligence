@@ -245,3 +245,49 @@ def test_morans_i_permutation_test_distinguishes_structure_from_noise() -> None:
     noise = compute_morans_i(df, "noise", n_permutations=199)
     assert smooth["p_value_positive"] <= 0.01 and smooth["z_score"] > 5
     assert noise["p_value_positive"] > 0.01
+
+
+def test_mapped_open_habitat_is_protected_from_tree_planting() -> None:
+    import pytest
+
+    cfg = load_preset(
+        "ottawa_gatineau_corridor",
+        optional_local_layers={"alvar": "alvar.gpkg"},
+        protected_open_habitat_layers=("alvar",),
+    )
+    gdf = _synthetic_square_landscape(rows=1, cols=3)
+    # All three units are shrubland next to a seed source (would be ANR candidates)
+    gdf["shrub_frac"] = 0.80
+    gdf["mean_dist_to_forest_m"] = 60.0
+    gdf["local_alvar_frac"] = [0.0, 0.05, 0.40]
+
+    out = classify_restoration_pathways(gdf, cfg)
+    assert list(out["restoration_pathway"]) == [
+        "assisted_natural_regeneration",
+        "assisted_natural_regeneration",  # below the 10% default threshold
+        "protected_open_habitat",
+    ]
+    assert out.loc[2, "restorable_area_ha"] == 0.0
+    assert bool(out.loc[2, "is_restoration_candidate"]) is False
+    assert out["open_habitat_frac"].tolist() == [0.0, 0.05, 0.4]
+
+    # A configured layer that was never attached is an error, not silent non-protection
+    with pytest.raises(KeyError):
+        classify_restoration_pathways(gdf.drop(columns=["local_alvar_frac"]), cfg)
+
+
+def test_open_habitat_config_normalization_and_validation() -> None:
+    import pytest
+
+    from dfi.config import StudyAreaConfig
+
+    cfg = StudyAreaConfig.from_bbox(
+        study_id="t", name="t", bbox=(-76.0, 45.3, -75.9, 45.4), protected_open_habitat_layers="alvar"
+    )
+    assert cfg.protected_open_habitat_layers == ("alvar",)
+    assert cfg.to_dict()["protected_open_habitat_layers"] == ["alvar"]
+    assert StudyAreaConfig.from_dict(cfg.to_dict()).protected_open_habitat_layers == ("alvar",)
+    with pytest.raises(ValueError):
+        StudyAreaConfig.from_bbox(
+            study_id="t", name="t", bbox=(-76.0, 45.3, -75.9, 45.4), open_habitat_min_frac=0.0
+        )
