@@ -2,6 +2,15 @@
 
 ## 0.2.0 — Robustness & thesis-alignment review
 
+### Final audit
+- Notebook 06 now applies Phase 5 water / planting-stock limits, so governance regimes are
+  compared under exactly the scenario constraints.
+- The interface (`app.py`, Notebook 07) exposes community-defined priorities (when a community
+  layer exists) and water / planting-stock caps, pre-filled from Phase 5.
+- Phase 1 persists the effective study-area configuration, so downstream notebooks always read
+  the settings the grid was built with (also when Phase 1 runs without a Phase 0 cache).
+- Notebook guide lists every artifact, including the study-area handoff and experiment log.
+
 ### Fixed (scientific correctness)
 - **Sentinel-2 radiometric harmonization order:** scenes were selected by cloud cover but
   `stackstac` re-sorts them by date, so the Processing Baseline ≥ 04.00 `+1000 DN` offsets

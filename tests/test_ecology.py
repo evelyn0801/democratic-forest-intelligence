@@ -220,3 +220,13 @@ def test_spatial_cv_design_adapts_to_landscape_size_and_smoothness() -> None:
     assert all(d["block_size_m"] >= 4 * 250.0 for d in (rough, smooth, tiny))
     assert all(d["buffer_m"] >= 500.0 for d in (rough, smooth, tiny))
     assert tiny["n_folds"] < 5  # a ~3 km box cannot support 5 separated folds
+
+
+def test_phase1_save_persists_effective_config(tmp_path) -> None:
+    from dfi.config import StudyAreaConfig
+    from dfi.ecology import save_ecology_baseline
+
+    cfg = load_preset("waterloo_grand_river", grid_cell_size_m=500, protect_native_grasslands=False)
+    units = _synthetic_square_landscape(rows=2, cols=2)
+    paths = save_ecology_baseline(cfg, units, units.iloc[0:0], {"n_units": 4}, tmp_path)
+    assert StudyAreaConfig.from_yaml(paths["study_area_config"]) == cfg

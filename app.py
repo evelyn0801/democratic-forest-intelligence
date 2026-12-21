@@ -117,10 +117,21 @@ def main() -> None:
         w_bio = st.slider("Biodiversity Habitat", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
         w_conn = st.slider("Corridor Connectivity (ΔPC)", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
         w_res = st.slider("Hydrologic & Climate Resilience", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
+        res = landscape_resource_ranges(bundle)
+        w_comm = 0.0
+        if res["has_community_layer"]:
+            w_comm = st.slider(
+                "Community-Defined Priorities",
+                0.0,
+                1.0,
+                0.0,
+                0.05,
+                disabled=strategy != "weighted_preferences",
+                help="From the community-supplied priority layer attached for this study area.",
+            )
 
         st.header("4. Resource Limits & Pricing (Layer 4)")
         # Caps and slider ranges scale to THIS landscape's eligible restorable area
-        res = landscape_resource_ranges(bundle)
         rb, ra, rl = (res["ranges"][k] for k in ("max_budget", "max_area_ha", "max_labor_days"))
         max_budget = st.number_input(
             "Budget Cap", rb["min"], rb["max"], res["defaults"]["max_budget"], rb["step"]
@@ -132,6 +143,15 @@ def main() -> None:
             "Labor Cap (person-days)", rl["min"], rl["max"], res["defaults"]["max_labor_days"], rl["step"]
         )
         carbon_price = st.slider("Carbon Price ($ / tCO2e)", 25.0, 200.0, 80.0, 5.0)
+        extra_caps: dict[str, float] = {}
+        for key, label in (("water_m3", "Water Cap (m³, 0 = none)"), ("seedlings", "Planting Stock Cap (seedlings, 0 = none)")):
+            total = res["landscape_totals"].get(key, 0.0)
+            if total > 0:
+                cap = st.number_input(
+                    label, 0.0, float(total), float(res["extra_caps"].get(key, 0.0)), max(1.0, round(total / 100.0))
+                )
+                if cap > 0:
+                    extra_caps[key] = float(cap)
 
         st.header("5. Equity, UQ & Sovereignty Guardrails")
         min_deficit = st.slider("Canopy-Deficit Equity Floor", 0.0, 0.50, 0.25, 0.05)
@@ -172,6 +192,8 @@ def main() -> None:
         w_biodiversity=w_bio,
         w_connectivity=w_conn,
         w_resilience=w_res,
+        w_community=float(w_comm),
+        extra_caps=extra_caps,
         max_budget=float(max_budget),
         max_area_ha=float(max_area),
         max_labor_days=float(max_labor),
