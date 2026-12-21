@@ -44,6 +44,7 @@ sensitive areas, tree inventory) plug in through `optional_local_layers`.
 | Ecological outcomes, cost, land, uncertainty, computational requirements per scenario | Scenario tables + CQR robustness + Layer 3 cost tags |
 | Governance as competing hypotheses: market, regulated market, public, commons, cooperative, participatory | `governance.DEFAULT_REGIME_SPECS` evaluated on ecology, efficiency, equity, employment, accountability, resilience |
 | Indigenous sovereignty not reduced to a weight | Upstream FPIC masks; OCAP®/CARE audit; territorial context per study area |
+| "Do not assume the answer in advance"; commitments generate questions, not answers | Interpretation sections state hypotheses; `evidence.*_findings` generate each notebook's conclusions (and Notebook 07's research-ladder synthesis) from that study area's saved results, with uncertainty |
 
 ## Democratic interface & evaluation
 

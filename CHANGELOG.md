@@ -2,6 +2,15 @@
 
 ## 0.2.0 — Robustness & thesis-alignment review
 
+### Evidence-first interpretation
+- Interpretation sections in Notebooks 01–07 no longer state results written in advance
+  (several carried numbers from one Ottawa–Gatineau run, e.g. fixed R², efficiency ratios and
+  overlap percentages, and asserted that particular governance regimes win). They now pose the
+  questions as hypotheses, and the new `dfi.evidence` module generates each notebook's findings
+  — and Notebook 07's research-ladder synthesis — from the user's own study area's saved
+  outputs, including bootstrap intervals and permutation p-values, saying so when evidence is
+  inconclusive.
+
 ### Scientific-rigor audit
 - **Uncertainty on model comparisons:** paired spatial-block bootstrap intervals for skill and
   skill differences (Notebooks 02/03); Phase 4 flags whether extra compute is justified by a
