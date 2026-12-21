@@ -4,7 +4,7 @@ Implements scientifically defensible, observable ecological prediction tasks
 with strict anti-leakage feature whitelists:
 1. ``canopy_structure_sar``: Predict independent L-band radar canopy volume
    (ALOS PALSAR HV dB) from strictly non-SAR optical, terrain, and landscape
-   features.
+   features observed in the same (baseline) epoch as the SAR mosaic.
 2. ``disturbance_susceptibility``: Predict multi-year canopy disturbance
    severity (dNBR) on forested units using strictly pre-disturbance baseline
    features (zero temporal leakage).
@@ -12,6 +12,11 @@ with strict anti-leakage feature whitelists:
    purely from abiotic microsite features (elevation, slope, TRI, TWI, waterway
    proximity), enabling uncertainty-aware site-index estimation on candidate
    restoration units for Phase 5 optimization.
+4. ``disturbance_occurrence`` (classification): Predict whether a forested
+   unit experiences observable canopy disturbance (disturbed-pixel fraction
+   above a threshold) from strictly pre-disturbance features, using the
+   Logistic Regression -> Decision Tree -> Random Forest -> Gradient Boosting
+   progression with calibrated probabilistic metrics (ROC-AUC, PR-AUC, Brier).
 """
 
 from __future__ import annotations
@@ -27,22 +32,32 @@ from typing import Any
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMRegressor
+from lightgbm import LGBMClassifier, LGBMRegressor
 from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 from sklearn.base import RegressorMixin, clone
-from sklearn.dummy import DummyRegressor
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
-from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
+    brier_score_loss,
+    log_loss,
+    mean_absolute_error,
+    r2_score,
+    roc_auc_score,
+    root_mean_squared_error,
+)
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeRegressor
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from dfi.ecology import compute_morans_i
+from dfi.utils import log_experiment, write_json
 
 # Explicitly banned identifier/coordinate/leakage columns that must NEVER enter X
 FORBIDDEN_FEATURE_COLS: frozenset[str] = frozenset(
@@ -64,6 +79,27 @@ FORBIDDEN_FEATURE_COLS: frozenset[str] = frozenset(
 )
 
 
+# Columns that are only observable AFTER the baseline epoch (recent imagery or
+# baseline->recent change). They must never predict a baseline->recent outcome.
+POST_BASELINE_COLS: frozenset[str] = frozenset(
+    {
+        "ndvi_recent",
+        "ndmi_recent",
+        "nbr_recent",
+        "evi_recent",
+        "dnbr_mean",
+        "dnbr_p90",
+        "dndmi_mean",
+        "dndvi_mean",
+        "disturbed_pixel_frac",
+    }
+)
+
+# SAR-derived columns. Their epoch is the ALOS PALSAR mosaic year recorded by
+# ``dfi.data.load_alos_palsar`` (``temporal_alignment`` metadata).
+SAR_FEATURE_PREFIX = "sar_"
+
+
 @dataclass(frozen=True)
 class EcologicalTaskSpec:
     """Strict specification of an observable ecological prediction task."""
@@ -76,6 +112,9 @@ class EcologicalTaskSpec:
     filter_forest_only: bool = False
     min_forest_frac: float = 0.0
     description: str = ""
+    task_type: str = "regression"  # "regression" | "classification"
+    positive_threshold: float | None = None  # classification: y = target >= threshold
+    pre_disturbance_only: bool = False  # predictors must pre-date the outcome window
 
 
 ECOLOGICAL_TASKS: dict[str, EcologicalTaskSpec] = {
@@ -103,10 +142,10 @@ ECOLOGICAL_TASKS: dict[str, EcologicalTaskSpec] = {
             "tri_mean_m",
             "twi_mean",
             "twi_p90",
-            "ndvi_recent",
-            "ndmi_recent",
-            "nbr_recent",
-            "evi_recent",
+            "ndvi_base",
+            "ndmi_base",
+            "nbr_base",
+            "evi_base",
             "dist_to_road_m",
             "dist_to_waterway_m",
             "dist_to_protected_m",
@@ -114,7 +153,9 @@ ECOLOGICAL_TASKS: dict[str, EcologicalTaskSpec] = {
         filter_forest_only=False,
         description=(
             "Tests whether optical reflectance, land-cover geometry, and terrain "
-            "features can predict independent L-band radar woody biomass structure."
+            "features can predict independent L-band radar woody biomass structure. "
+            "Optical predictors come from the baseline composite so they are "
+            "contemporaneous with the (baseline-aligned) ALOS PALSAR mosaic."
         ),
     ),
     "disturbance_susceptibility": EcologicalTaskSpec(
@@ -150,8 +191,50 @@ ECOLOGICAL_TASKS: dict[str, EcologicalTaskSpec] = {
         description=(
             "Predicts baseline-to-recent canopy disturbance severity (windthrow, "
             "pests, fire, drought) using strictly pre-disturbance predictors "
-            "(zero temporal leakage from recent imagery)."
+            "(zero temporal leakage from recent imagery; SAR predictors are "
+            "dropped automatically if the SAR epoch post-dates the baseline)."
         ),
+        pre_disturbance_only=True,
+    ),
+    "disturbance_occurrence": EcologicalTaskSpec(
+        task_id="disturbance_occurrence",
+        title="Forest Canopy Disturbance Occurrence (Binary, from Pre-Disturbance Features)",
+        target_col="disturbed_pixel_frac",
+        target_units="P(disturbed-pixel fraction >= 0.15)",
+        feature_cols=(
+            "forest_frac",
+            "interior_forest_frac",
+            "forest_edge_m_per_ha",
+            "shannon_lc_diversity",
+            "elev_mean_m",
+            "elev_std_m",
+            "slope_mean_deg",
+            "slope_p90_deg",
+            "tri_mean_m",
+            "twi_mean",
+            "twi_p90",
+            "ndvi_base",
+            "ndmi_base",
+            "nbr_base",
+            "evi_base",
+            "sar_hv_mean_db",
+            "sar_hv_std_db",
+            "sar_hv_hh_ratio_db",
+            "dist_to_road_m",
+            "dist_to_waterway_m",
+            "dist_to_protected_m",
+        ),
+        filter_forest_only=True,
+        min_forest_frac=0.40,
+        description=(
+            "Classifies whether a forested planning unit shows observable canopy "
+            "disturbance (>= 15% of valid Sentinel-2 pixels with dNBR >= 0.10) between "
+            "the baseline and recent epochs, using strictly pre-disturbance predictors. "
+            "Evaluated with the Logistic -> Tree -> Forest -> Boosting progression."
+        ),
+        task_type="classification",
+        positive_threshold=0.15,
+        pre_disturbance_only=True,
     ),
     "site_potential_structure": EcologicalTaskSpec(
         task_id="site_potential_structure",
@@ -187,17 +270,105 @@ def get_task_spec(task_id: str) -> EcologicalTaskSpec:
     overlap = FORBIDDEN_FEATURE_COLS.intersection(spec.feature_cols)
     if overlap or spec.target_col in spec.feature_cols:
         raise AssertionError(f"Leakage detected in task {task_id!r}: {overlap}")
+    if spec.pre_disturbance_only:
+        temporal = POST_BASELINE_COLS.intersection(spec.feature_cols)
+        if temporal:
+            raise AssertionError(
+                f"Temporal leakage in task {task_id!r}: post-baseline predictors {sorted(temporal)}"
+            )
+    if spec.task_type not in {"regression", "classification"}:
+        raise ValueError(f"Unknown task_type {spec.task_type!r} for task {task_id!r}.")
+    if spec.task_type == "classification" and spec.positive_threshold is None:
+        raise ValueError(f"Classification task {task_id!r} requires positive_threshold.")
     return spec
+
+
+def infer_sar_temporal_alignment(audit_doc: dict[str, Any] | None) -> str | None:
+    """Infer whether the cached SAR mosaic pre-dates the baseline from ``audit_summary.json``.
+
+    Returns ``"pre_or_at_baseline"``, ``"post_baseline"``, or ``None`` when the
+    audit document does not carry enough information. Works with audit files
+    written before SAR epochs were recorded explicitly (``requested_year`` only).
+    """
+    if not isinstance(audit_doc, dict):
+        return None
+    audit = audit_doc.get("audit", audit_doc)
+    sar_meta = audit.get("alos_palsar_meta", {}) if isinstance(audit, dict) else {}
+    if not isinstance(sar_meta, dict):
+        return None
+    if sar_meta.get("temporal_alignment"):
+        return str(sar_meta["temporal_alignment"])
+    sar_year = sar_meta.get("year", sar_meta.get("requested_year"))
+    study = audit_doc.get("study_area", {})
+    baseline = sar_meta.get("baseline_year", study.get("baseline_year") if isinstance(study, dict) else None)
+    if sar_year is None or baseline is None:
+        return None
+    return "post_baseline" if int(sar_year) > int(baseline) else "pre_or_at_baseline"
+
+
+def resolve_spatial_buffer_m(
+    study_dir: str | Path,
+    requested_m: float | None = 0.0,
+    default_m: float = 500.0,
+) -> float:
+    """Return the spatial-CV buffer for a study area.
+
+    A positive ``requested_m`` wins. Otherwise the landscape-adaptive buffer
+    recommended in Phase 1 (``ecology_baseline_summary.json`` -> ``spatial_cv``)
+    is used, so classical (Notebook 02) and deep (Notebook 03) models are
+    evaluated on identical, area-appropriate splits; ``default_m`` is the last
+    resort for older caches.
+    """
+    if requested_m is not None and float(requested_m) > 0:
+        return float(requested_m)
+    summary_path = Path(study_dir) / "ecology_baseline_summary.json"
+    if summary_path.exists():
+        try:
+            design = json.loads(summary_path.read_text(encoding="utf-8")).get("spatial_cv", {})
+            buffer_m = float(design.get("buffer_m") or 0.0)
+            if buffer_m > 0:
+                return buffer_m
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            pass
+    return float(default_m)
+
+
+def task_target(df: pd.DataFrame, spec: EcologicalTaskSpec) -> np.ndarray:
+    """Return the modeling target ``y`` (binary int labels for classification tasks)."""
+    raw = df[spec.target_col].to_numpy(dtype=np.float64)
+    if spec.task_type == "classification":
+        return (raw >= float(spec.positive_threshold)).astype(np.int64)
+    return raw
 
 
 def prepare_task_dataset(
     units_gdf: gpd.GeoDataFrame,
     task_id: str = "canopy_structure_sar",
     min_s2_obs: int = 1,
+    sar_temporal_alignment: str | None = None,
 ) -> tuple[gpd.GeoDataFrame, list[str], EcologicalTaskSpec]:
-    """Filter planning units and validate feature/target columns for a task."""
+    """Filter planning units and validate feature/target columns for a task.
+
+    Parameters
+    ----------
+    sar_temporal_alignment:
+        ``"post_baseline"`` when the ALOS PALSAR mosaic was acquired after the
+        baseline year (see :func:`infer_sar_temporal_alignment`). For tasks that
+        must use strictly pre-disturbance predictors, SAR features are then
+        dropped with a warning instead of silently leaking the outcome.
+    """
     spec = get_task_spec(task_id)
     available_features = [c for c in spec.feature_cols if c in units_gdf.columns]
+    if spec.pre_disturbance_only and sar_temporal_alignment == "post_baseline":
+        dropped = [c for c in available_features if c.startswith(SAR_FEATURE_PREFIX)]
+        if dropped:
+            warnings.warn(
+                f"Dropping SAR predictors {dropped} from {task_id!r}: the SAR mosaic "
+                "post-dates the baseline year and would leak disturbance information.",
+                UserWarning,
+                stacklevel=2,
+            )
+            available_features = [c for c in available_features if c not in dropped]
     if not available_features:
         raise ValueError(f"None of the required feature columns for {task_id!r} exist in units_gdf.")
 
@@ -479,6 +650,196 @@ def run_spatial_leakage_benchmark(
         )
     leakage_df = pd.DataFrame(leak_rows)
     return metrics_df, leakage_df, oof_by_scheme
+
+
+def build_classical_classifier_registry(
+    seed: int = 42, n_jobs: int = DEFAULT_N_JOBS
+) -> dict[str, Pipeline]:
+    """Return the 5-model classification progression (prior -> Logistic -> ... -> LightGBM).
+
+    Mirrors :func:`build_classical_model_registry` for binary ecological
+    outcomes. All preprocessing lives inside each Pipeline (fit per training
+    fold only). Class imbalance is handled with balanced class weights rather
+    than resampling, so out-of-fold probabilities remain comparable.
+    """
+    return {
+        "DummyPrior": Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                ("model", DummyClassifier(strategy="prior")),
+            ]
+        ),
+        "LogisticRegression": Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+                ("model", LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000)),
+            ]
+        ),
+        "DecisionTree": Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                (
+                    "model",
+                    DecisionTreeClassifier(
+                        max_depth=6, min_samples_leaf=20, class_weight="balanced", random_state=seed
+                    ),
+                ),
+            ]
+        ),
+        "RandomForest": Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                (
+                    "model",
+                    RandomForestClassifier(
+                        n_estimators=300,
+                        max_depth=14,
+                        min_samples_leaf=5,
+                        class_weight="balanced_subsample",
+                        n_jobs=n_jobs,
+                        random_state=seed,
+                    ),
+                ),
+            ]
+        ),
+        "LightGBM": Pipeline(
+            [
+                ("imputer", SimpleImputer(strategy="median")),
+                (
+                    "model",
+                    LGBMClassifier(
+                        n_estimators=250,
+                        learning_rate=0.05,
+                        num_leaves=31,
+                        min_child_samples=20,
+                        subsample=0.8,
+                        subsample_freq=1,
+                        colsample_bytree=0.8,
+                        class_weight="balanced",
+                        random_state=seed,
+                        n_jobs=n_jobs,
+                        verbose=-1,
+                    ),
+                ),
+            ]
+        ),
+    }
+
+
+def _positive_proba(model: Any, x: pd.DataFrame, n_rows: int) -> np.ndarray:
+    """Return P(y=1) even when a training fold contained a single class."""
+    proba = model.predict_proba(x)
+    classes = list(getattr(model, "classes_", []))
+    if 1 in classes:
+        return proba[:, classes.index(1)].astype(np.float64)
+    return np.zeros(n_rows, dtype=np.float64)
+
+
+def evaluate_classification_cv(
+    df: gpd.GeoDataFrame,
+    feature_cols: list[str],
+    spec: EcologicalTaskSpec,
+    scheme: str = "buffered_spatial_block",
+    buffer_m: float = 500.0,
+    seed: int = 42,
+    models: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+    """Evaluate the classifier progression for a binary task under a CV scheme.
+
+    Metrics are computed on pooled out-of-fold probabilities (robust when a
+    spatial fold contains a single class): ROC-AUC, PR-AUC (average precision,
+    compared against the positive-class prevalence), Brier score, log loss,
+    and balanced accuracy at p >= 0.5.
+    """
+    if spec.task_type != "classification":
+        raise ValueError(f"Task {spec.task_id!r} is not a classification task.")
+    registry = models or build_classical_classifier_registry(seed=seed)
+    X = df[feature_cols].copy()
+    y = task_target(df, spec)
+    if len(np.unique(y)) < 2:
+        raise ValueError(
+            f"Task {spec.task_id!r} has a single class (prevalence={y.mean():.3f}); "
+            "adjust positive_threshold or the study period."
+        )
+    splits = make_cv_splits(df, scheme=scheme, buffer_m=buffer_m, seed=seed)
+    prevalence = float(y.mean())
+
+    records: list[dict[str, Any]] = []
+    oof: dict[str, np.ndarray] = {}
+    for model_name, estimator in registry.items():
+        proba = np.full(len(df), np.nan, dtype=np.float64)
+        train_secs = 0.0
+        infer_secs = 0.0
+        for tr_idx, va_idx in splits:
+            m = clone(estimator)
+            t0 = time.perf_counter()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                m.fit(X.iloc[tr_idx], y[tr_idx])
+            train_secs += time.perf_counter() - t0
+            t1 = time.perf_counter()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                proba[va_idx] = _positive_proba(m, X.iloc[va_idx], len(va_idx))
+            infer_secs += time.perf_counter() - t1
+
+        valid = np.isfinite(proba)
+        yv, pv = y[valid], np.clip(proba[valid], 1e-6, 1.0 - 1e-6)
+        two_classes = len(np.unique(yv)) == 2
+        records.append(
+            {
+                "cv_scheme": scheme,
+                "model": model_name,
+                "roc_auc": round(float(roc_auc_score(yv, pv)), 4) if two_classes else np.nan,
+                "pr_auc": round(float(average_precision_score(yv, pv)), 4) if two_classes else np.nan,
+                "positive_prevalence": round(prevalence, 4),
+                "brier": round(float(brier_score_loss(yv, pv)), 4),
+                "log_loss": round(float(log_loss(yv, pv, labels=[0, 1])), 4),
+                "balanced_accuracy": round(float(balanced_accuracy_score(yv, pv >= 0.5)), 4),
+                "n_evaluated": int(valid.sum()),
+                "total_train_sec": round(train_secs, 3),
+                "total_infer_sec": round(infer_secs, 4),
+            }
+        )
+        oof[model_name] = proba
+    return pd.DataFrame(records), oof
+
+
+def run_classification_leakage_benchmark(
+    df: gpd.GeoDataFrame,
+    feature_cols: list[str],
+    spec: EcologicalTaskSpec,
+    buffer_m: float = 500.0,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare Random vs. Spatial vs. Buffered Spatial CV for a binary ecological task.
+
+    Returns the full metrics table and a per-model leakage summary
+    (``auc_leakage_inflation = AUC_random - AUC_buffered``).
+    """
+    frames = [
+        evaluate_classification_cv(df, feature_cols, spec, scheme=sch, buffer_m=buffer_m, seed=seed)[0]
+        for sch in ("random_kfold", "spatial_block", "buffered_spatial_block")
+    ]
+    metrics_df = pd.concat(frames, ignore_index=True)
+    piv = metrics_df.pivot(index="model", columns="cv_scheme", values="roc_auc")
+    brier = metrics_df.pivot(index="model", columns="cv_scheme", values="brier")
+    leakage_df = pd.DataFrame(
+        {
+            "model": piv.index,
+            "random_auc": piv["random_kfold"].to_numpy(),
+            "spatial_auc": piv["spatial_block"].to_numpy(),
+            "buffered_spatial_auc": piv["buffered_spatial_block"].to_numpy(),
+            "auc_leakage_inflation": np.round(
+                piv["random_kfold"].to_numpy() - piv["buffered_spatial_block"].to_numpy(), 4
+            ),
+            "buffered_spatial_brier": brier["buffered_spatial_block"].to_numpy(),
+        }
+    ).reset_index(drop=True)
+    order = {name: i for i, name in enumerate(build_classical_classifier_registry(seed=seed))}
+    leakage_df = leakage_df.sort_values("model", key=lambda s: s.map(order)).reset_index(drop=True)
+    return metrics_df, leakage_df
 
 
 def fit_spatial_conformal_quantile_intervals(
@@ -768,5 +1129,12 @@ def save_classical_ml_artifacts(
     bench_path = out_dir / "ml_classical_benchmark.json"
 
     predictions_gdf.to_parquet(pred_path)
-    bench_path.write_text(json.dumps(benchmark_payload, indent=2), encoding="utf-8")
+    write_json(bench_path, benchmark_payload)
+    log_experiment(
+        out_dir,
+        "phase2_classical_ml",
+        params={k: benchmark_payload.get(k) for k in ("primary_task", "spatial_buffer_m", "uq_alpha", "feature_cols")},
+        metrics={"leakage_audit": benchmark_payload.get("leakage_audit"), "cqr": benchmark_payload.get("cqr_summary")},
+        artifacts=[pred_path, bench_path],
+    )
     return {"predictions": pred_path, "benchmark": bench_path}

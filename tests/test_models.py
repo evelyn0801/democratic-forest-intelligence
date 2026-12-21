@@ -16,6 +16,7 @@ from dfi.models import (
     get_task_spec,
     make_cv_splits,
     predict_site_potential_for_candidates,
+    prepare_task_dataset,
     run_spatial_leakage_benchmark,
 )
 
@@ -163,3 +164,71 @@ def test_site_potential_prediction_outputs_uncertainty_and_deficit() -> None:
     assert (site_df["site_potential_ci_high_db"] >= site_df["site_potential_ci_low_db"]).all()
     assert (site_df["structural_deficit_db"] >= 0.0).all()
     assert meta["n_mature_forest_training_units"] >= 60
+
+
+def test_temporal_guard_drops_post_baseline_sar_predictors() -> None:
+    import warnings
+
+    from dfi.models import POST_BASELINE_COLS, infer_sar_temporal_alignment
+
+    gdf = _synthetic_ecological_grid(rows=12, cols=12)
+    for task_id in ("disturbance_susceptibility", "disturbance_occurrence"):
+        spec = get_task_spec(task_id)
+        assert spec.pre_disturbance_only
+        assert POST_BASELINE_COLS.isdisjoint(spec.feature_cols)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, feats, _ = prepare_task_dataset(
+            gdf, task_id="disturbance_susceptibility", sar_temporal_alignment="post_baseline"
+        )
+    assert not any(f.startswith("sar_") for f in feats)
+    assert any("post-dates the baseline" in str(w.message) for w in caught)
+
+    _, feats_ok, _ = prepare_task_dataset(
+        gdf, task_id="disturbance_susceptibility", sar_temporal_alignment="pre_or_at_baseline"
+    )
+    assert "sar_hv_mean_db" in feats_ok
+
+    # Canopy-structure task uses SAR as its *target*, never as a predictor: unaffected
+    _, canopy_feats, canopy_spec = prepare_task_dataset(
+        gdf, task_id="canopy_structure_sar", sar_temporal_alignment="post_baseline"
+    )
+    assert canopy_spec.target_col == "sar_hv_mean_db" and "ndvi_base" in canopy_feats
+
+    legacy_audit = {
+        "study_area": {"baseline_year": 2019},
+        "audit": {"alos_palsar_meta": {"requested_year": 2021}},
+    }
+    assert infer_sar_temporal_alignment(legacy_audit) == "post_baseline"
+    assert infer_sar_temporal_alignment(None) is None
+
+
+def test_disturbance_occurrence_classification_progression() -> None:
+    from dfi.models import run_classification_leakage_benchmark, task_target
+
+    gdf = _synthetic_ecological_grid(rows=16, cols=16)
+    rng = np.random.default_rng(7)
+    # Observable disturbance driven by exposed, steep, dry sites (pre-disturbance features)
+    logit = 1.1 * (gdf["slope_mean_deg"] - gdf["slope_mean_deg"].mean()) - 0.9 * (
+        gdf["twi_mean"] - gdf["twi_mean"].mean()
+    )
+    p = 1.0 / (1.0 + np.exp(-logit.to_numpy()))
+    gdf["disturbed_pixel_frac"] = np.clip(0.3 * p + rng.normal(0, 0.04, len(gdf)), 0.0, 1.0)
+
+    df, feats, spec = prepare_task_dataset(gdf, task_id="disturbance_occurrence")
+    y = task_target(df, spec)
+    assert set(np.unique(y)) == {0, 1}
+
+    metrics, leakage = run_classification_leakage_benchmark(df, feats, spec, buffer_m=300.0)
+    assert set(metrics["cv_scheme"]) == {"random_kfold", "spatial_block", "buffered_spatial_block"}
+    assert list(leakage["model"]) == [
+        "DummyPrior",
+        "LogisticRegression",
+        "DecisionTree",
+        "RandomForest",
+        "LightGBM",
+    ]
+    buff = metrics[metrics["cv_scheme"] == "buffered_spatial_block"].set_index("model")
+    assert buff.loc["LogisticRegression", "roc_auc"] > 0.70
+    assert buff.loc["LogisticRegression", "brier"] < buff.loc["DummyPrior", "brier"]

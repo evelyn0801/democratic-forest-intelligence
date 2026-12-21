@@ -50,6 +50,8 @@ Layer 4 & 5 (Socioeconomics + 6 Governance Institutions + Upstream FPIC Boundary
 Layer 6 (Stakeholder Priorities, Risk Aversion & Equity Floors)
    ↓  [Sub-second HiGHS MILP reoptimize_from_stakeholder_preferences()]
 Updated Spatial Diff Map + 4D Trade-Offs + Assumptions Statement + Briefing Export (.md / .json)
+   ↓  [Export a carried-forward proposal: stakeholder_feedback.json]
+Layer 2 & 4 re-run (Notebook 05 · apply_stakeholder_feedback): new constraints → recomputed scenarios
 ```
 
 Key closed-loop levers available to stakeholders:
@@ -67,6 +69,21 @@ Key closed-loop levers available to stakeholders:
   energy (mWh), cooling water (mL), and grid carbon (mg CO₂e) for every click,
   comparing cumulative interactive deliberation compute against a single heavy
   `PyTorchPatchCNN` pass.
+- **Feedback Export (closing the loop):** `DeliberationSession.export_feedback_constraints()`
+  / `save_feedback_constraints()` (or the *Close the Loop* panel in `app.py`) turn a
+  proposal the group chooses to carry forward into constraints that Notebook 05 re-ingests.
+  The model recomputes consequences; it never chooses on the group's behalf.
 - **Deliberation Session & Briefing Export:** Bookmark multiple competing
   stakeholder proposals, inspect their spatial Jaccard overlap, and download a
   reproducible Markdown briefing and JSON audit record.
+
+## 4. Participatory Testing (Phase VI)
+
+The *Participatory Evaluation* tab (and `DeliberationSession.record_participant_evaluation`)
+collects anonymous 1–5 Likert responses on eight items — transparency of assumptions,
+understanding of uncertainty, clarity of trade-offs, ability to express community values,
+perceived authority of the tool, hidden values, understanding of compute costs, and trust to
+*inform* (not make) decisions. Items that signal technocratic bias are reverse-scored by
+`summarize_participatory_evaluations`, so higher is always better for democratic deliberation.
+No names or contact details are stored. Obtain research-ethics-board approval before testing
+with community stakeholders.

@@ -31,11 +31,14 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.spatial import cKDTree
 
 from dfi.config import StudyAreaConfig
+from dfi.footprint import extract_layer3_cost_tag
 from dfi.optimize import (
     OBJECTIVE_COLS,
     ResourceConstraints,
+    append_extra_cap_rows,
     solve_weighted_milp_scenario,
 )
+from dfi.utils import log_experiment, milp_solution_status, write_json
 
 
 @dataclass(frozen=True)
@@ -659,9 +662,9 @@ def _solve_milp_binary(
         constraints=[LinearConstraint(np.vstack(a_rows), lb=np.array(lb), ub=np.array(ub))],
         options={"mip_rel_gap": 0.005, "time_limit": time_limit},
     )
-    if res.x is None or res.status not in (0, 1):
+    status = milp_solution_status(res)
+    if status is None:
         return np.zeros(n, dtype=bool), f"infeasible_status_{res.status}"
-    status = "optimal" if res.status == 0 else "time_limit_feasible"
     return np.round(res.x).astype(bool), status
 
 
@@ -718,6 +721,7 @@ def _solve_participatory_minimax(
         a_rows.append(row_card)
         lbs.append(float(constraints.min_units))
         ubs.append(float(constraints.max_units) if constraints.max_units is not None else float(n))
+        append_extra_cap_rows(a_rows, lbs, ubs, cands, constraints, n_aux_vars=1)
 
         # Minimax objective parity: (B_k(x) / B_k*) - tau >= 0
         for obj_key, col in OBJECTIVE_COLS.items():
@@ -759,9 +763,9 @@ def _solve_participatory_minimax(
         return np.vstack(a_rows), np.array(lbs), np.array(ubs)
 
     for inc_eq, inc_zone, label_tag in [
-        (True, True, "optimal"),
-        (True, False, "optimal_relaxed_zone_cap"),
-        (False, False, "optimal_relaxed_equity"),
+        (True, True, ""),
+        (True, False, "_relaxed_zone_cap"),
+        (False, False, "_relaxed_equity"),
     ]:
         a_mat, lb_arr, ub_arr = _build_rows(inc_eq, inc_zone)
         res = milp(
@@ -771,8 +775,9 @@ def _solve_participatory_minimax(
             constraints=[LinearConstraint(a_mat, lb=lb_arr, ub=ub_arr)],
             options={"mip_rel_gap": 0.005, "time_limit": 8.0},
         )
-        if res.x is not None and res.status in (0, 1):
-            return np.round(res.x[:n]).astype(bool), label_tag
+        status = milp_solution_status(res)
+        if status is not None:
+            return np.round(res.x[:n]).astype(bool), f"{status}{label_tag}"
 
     return np.zeros(n, dtype=bool), "infeasible"
 
@@ -820,6 +825,8 @@ def solve_governance_regime(
         float(constraints.max_labor_days),
         float(constraints.max_units) if constraints.max_units is not None else float(n),
     ]
+    # Extra finite resources (water, planting stock, ...) bind every regime identically
+    append_extra_cap_rows(base_a, base_lb, base_ub, cands, constraints)
 
     if spec.optimization_mode == "market_npv":
         unit_npv = pv_rev_mid - eff_cost
@@ -829,8 +836,9 @@ def solve_governance_regime(
             status = "market_unviable_at_price"
         else:
             # Allow 0..n units among NPV-positive parcels (never force negative-NPV selection)
-            a_m = [eff_cost, areas, eff_labor, np.ones(n, dtype=np.float64)]
-            lb_m = [-np.inf, -np.inf, -np.inf, 0.0]
+            a_m = list(base_a)
+            lb_m = list(base_lb)
+            lb_m[3] = 0.0  # cardinality row: allow selecting zero NPV-positive units
             ub_m = list(base_ub)
             mask, status = _solve_milp_binary(
                 c_obj=-np.maximum(unit_npv, 0.0),
@@ -1491,11 +1499,7 @@ def run_governance_suite(
             for k, v in enriched["regime_consensus_count"].value_counts().sort_index().items()
         },
         "sovereignty_analysis": sovereignty_meta,
-        "layer3_ai_cost_tag": (
-            layer3_ai_summary.get("recommended_model", "LightGBM")
-            if isinstance(layer3_ai_summary, dict)
-            else "LightGBM"
-        ),
+        "layer3_ai_cost_tag": extract_layer3_cost_tag(layer3_ai_summary),
     }
 
     return {
@@ -1547,8 +1551,15 @@ def save_governance_artifacts(
     suite_out["enriched_candidates"].to_parquet(p_geo)
     paths["allocations_parquet"] = p_geo
 
-    p_json = out / "governance_simulation_summary.json"
-    p_json.write_text(json.dumps(suite_out["summary"], indent=2), encoding="utf-8")
+    p_json = write_json(out / "governance_simulation_summary.json", suite_out["summary"])
+    summary = suite_out["summary"]
+    log_experiment(
+        out,
+        "phase6_governance_simulator",
+        params={k: summary.get(k) for k in ("constraints", "governance_params", "sovereignty_analysis")},
+        metrics={"regimes": summary.get("regimes")},
+        artifacts=[p_comp, p_geo, p_json],
+    )
     paths["summary_json"] = p_json
 
     return paths

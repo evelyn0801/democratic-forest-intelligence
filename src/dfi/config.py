@@ -7,8 +7,11 @@ editing analysis code.
 
 from __future__ import annotations
 
+import calendar
 import math
-from dataclasses import asdict, dataclass, field
+import os
+import warnings
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -95,16 +98,37 @@ COMPUTE_REGIONS: dict[str, dict[str, Any]] = {
 
 DEFAULT_EXCLUDED_WORLDCOVER: tuple[int, ...] = (50, 70, 80, 90, 95, 100)
 
+# Annual JAXA ALOS-2 PALSAR-2 25 m mosaics published in the Planetary Computer
+# ``alos-palsar-mosaic`` collection. Used to pick a SAR epoch that does not
+# post-date the baseline year (see :meth:`StudyAreaConfig.sar_mosaic_year`).
+ALOS_PALSAR_MOSAIC_YEARS: tuple[int, ...] = (2015, 2016, 2017, 2018, 2019, 2020, 2021)
+
+#: Environment variable that can point ``dfi`` at an institution-maintained presets YAML.
+PRESETS_ENV_VAR = "DFI_PRESETS_PATH"
+
+_PACKAGED_PRESETS = Path(__file__).resolve().parent / "presets" / "study_areas.yaml"
+
 
 def _default_presets_path() -> Path:
-    """Locate ``configs/study_areas.yaml`` relative to the repo root."""
-    here = Path(__file__).resolve()
-    for parent in [here.parent.parent.parent, Path.cwd()]:
-        candidate = parent / "configs" / "study_areas.yaml"
-        if candidate.exists():
-            return candidate
+    """Locate the study-area presets YAML.
+
+    Resolution order:
+    1. ``$DFI_PRESETS_PATH`` (institution-maintained override file)
+    2. The presets YAML shipped *inside* the installed ``dfi`` package, so
+       ``pip install git+https://...`` and Colab installs work without a repo
+       checkout.
+    """
+    env_path = os.environ.get(PRESETS_ENV_VAR, "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        if not candidate.exists():
+            raise FileNotFoundError(f"${PRESETS_ENV_VAR} points to a missing file: {candidate}")
+        return candidate
+    if _PACKAGED_PRESETS.exists():
+        return _PACKAGED_PRESETS
     raise FileNotFoundError(
-        "Could not locate configs/study_areas.yaml. Pass an explicit path to load_preset()."
+        "Could not locate the packaged presets file (dfi/presets/study_areas.yaml). "
+        f"Reinstall dfi, set ${PRESETS_ENV_VAR}, or pass an explicit presets_path."
     )
 
 
@@ -200,6 +224,15 @@ class StudyAreaConfig:
 
         if self.growing_season_months is None:
             self.growing_season_months = (6, 8) if self.hemisphere == "north" else (1, 3)
+            if abs(self.centroid_lat) < 23.5:
+                warnings.warn(
+                    f"Study area {self.id!r} lies in the tropics (lat {self.centroid_lat:.1f}); "
+                    f"the default growing season {self.growing_season_months} may fall in a "
+                    "cloudy wet season. Set growing_season_months explicitly (e.g., the local "
+                    "dry season) for cleaner Sentinel-2 composites.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         else:
             m0, m1 = int(self.growing_season_months[0]), int(self.growing_season_months[1])
             if not (1 <= m0 <= 12 and 1 <= m1 <= 12):
@@ -275,12 +308,28 @@ class StudyAreaConfig:
         """Return an ISO-8601 STAC datetime interval for the growing season."""
         assert self.growing_season_months is not None
         m_start, m_end = self.growing_season_months
-        end_day = {
-            1: 31, 2: 28, 3: 31, 4: 30, 5: 31, 6: 30,
-            7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
-        }[m_end]
+        end_day = calendar.monthrange(int(year), int(m_end))[1]  # leap-year aware
         start_year = year - 1 if m_start > m_end else year
         return f"{start_year:04d}-{m_start:02d}-01/{year:04d}-{m_end:02d}-{end_day:02d}"
+
+    def sar_mosaic_year(
+        self,
+        available_years: tuple[int, ...] = ALOS_PALSAR_MOSAIC_YEARS,
+    ) -> int:
+        """Return the ALOS-2 PALSAR-2 mosaic year to use for this study area.
+
+        Picks the latest annual mosaic that does **not** post-date
+        ``baseline_year``. SAR backscatter is used both as an ML target and as
+        a *pre-disturbance* predictor of baseline-to-recent disturbance, so a
+        SAR epoch acquired after the baseline (e.g., a 2021 mosaic for a 2019
+        baseline that brackets a 2020 wildfire) would leak the outcome into the
+        predictors. Falls back to the earliest available year (with the
+        alignment flagged by the loader) only when the baseline predates every
+        available mosaic.
+        """
+        years = sorted(int(y) for y in available_years)
+        not_after = [y for y in years if y <= int(self.baseline_year)]
+        return not_after[-1] if not_after else years[0]
 
     @classmethod
     def from_bbox(
@@ -299,9 +348,26 @@ class StudyAreaConfig:
         )
 
     @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StudyAreaConfig:
+        """Build a config from a mapping, ignoring derived keys (e.g., ``utm_epsg``).
+
+        Accepts both :meth:`to_yaml` payloads and the richer :meth:`to_dict`
+        provenance payloads written into ``audit_summary.json``.
+        """
+        allowed = {f.name for f in fields(cls)}
+        unknown = sorted(set(data) - allowed - _DERIVED_CONFIG_KEYS)
+        if unknown:
+            warnings.warn(
+                f"Ignoring unknown StudyAreaConfig keys: {unknown}", UserWarning, stacklevel=2
+            )
+        return cls(**{k: v for k, v in data.items() if k in allowed})
+
+    @classmethod
     def from_yaml(cls, path: str | Path) -> StudyAreaConfig:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        return cls(**data)
+        if not isinstance(data, dict):
+            raise TypeError(f"{path} does not contain a StudyAreaConfig mapping.")
+        return cls.from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -323,6 +389,12 @@ class StudyAreaConfig:
         payload["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
         out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
         return out
+
+
+# Keys produced by StudyAreaConfig.to_dict() that are derived, not constructor arguments
+_DERIVED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"effective_excluded_classes", "utm_epsg", "approx_area_km2", "approx_area_ha"}
+)
 
 
 def list_presets(presets_path: str | Path | None = None) -> list[str]:
@@ -349,3 +421,83 @@ def load_preset(
     params["id"] = preset_id
     params.update(overrides)
     return StudyAreaConfig(**params)
+
+
+# ---------------------------------------------------------------------------
+# Active study area: one choice in Notebook 00 drives every downstream notebook
+# ---------------------------------------------------------------------------
+
+ACTIVE_STUDY_FILENAME = "ACTIVE_STUDY"
+
+
+def set_active_study(processed_dir: str | Path, study_id: str) -> Path:
+    """Record ``study_id`` as the active study area under ``processed_dir``.
+
+    Notebook 00 calls this after caching a study area, so Notebooks 01-07 and
+    ``app.py`` follow the user's choice (preset *or* custom bounding box)
+    without editing a study ID in every notebook.
+    """
+    root = Path(processed_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / ACTIVE_STUDY_FILENAME
+    marker.write_text(str(study_id).strip() + "\n", encoding="utf-8")
+    return marker
+
+
+def get_active_study(processed_dir: str | Path) -> str | None:
+    """Return the active study ID recorded by :func:`set_active_study`, if any."""
+    marker = Path(processed_dir) / ACTIVE_STUDY_FILENAME
+    if not marker.exists():
+        return None
+    value = marker.read_text(encoding="utf-8").strip()
+    return value or None
+
+
+def resolve_study(
+    processed_dir: str | Path,
+    study_id: str | None = None,
+    require_cache: bool = True,
+) -> tuple[str, StudyAreaConfig, Path]:
+    """Resolve which study area a downstream notebook should use.
+
+    Resolution order:
+    1. an explicit ``study_id`` (any preset *or* custom ID);
+    2. the active study recorded by Notebook 00 (:func:`set_active_study`);
+    3. the only processed study area, if exactly one exists.
+
+    The configuration is read from ``<processed_dir>/<study_id>/study_area_config.yaml``
+    (so Phase 0 overrides such as custom years, bounding boxes, or sovereignty
+    masks are honored). Without a cache, a built-in preset of the same ID is
+    used when ``require_cache=False``.
+
+    Returns ``(study_id, cfg, study_dir)``.
+    """
+    root = Path(processed_dir)
+    chosen = (study_id or "").strip() or get_active_study(root)
+    if not chosen:
+        processed = sorted(
+            d.name for d in root.glob("*") if (d / "study_area_config.yaml").exists()
+        ) if root.exists() else []
+        if len(processed) == 1:
+            chosen = processed[0]
+        else:
+            raise ValueError(
+                "No study area selected. Run Notebook 00 (which records the active study "
+                f"area) or pass a study ID explicitly. Processed study areas: {processed}"
+            )
+
+    study_dir = root / chosen
+    cfg_path = study_dir / "study_area_config.yaml"
+    if cfg_path.exists():
+        return chosen, StudyAreaConfig.from_yaml(cfg_path), study_dir
+    if require_cache:
+        raise FileNotFoundError(
+            f"No cached configuration for study area {chosen!r} at {cfg_path}. "
+            "Run Notebook 00 for this study area first."
+        )
+    if chosen in list_presets():
+        return chosen, load_preset(chosen), study_dir
+    raise FileNotFoundError(
+        f"{chosen!r} is neither a processed study area nor a built-in preset. "
+        "Run Notebook 00 with a custom bounding box first."
+    )

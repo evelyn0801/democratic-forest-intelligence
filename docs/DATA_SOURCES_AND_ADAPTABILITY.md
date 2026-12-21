@@ -4,7 +4,7 @@ This document specifies the global open-data architecture powering **Democratic 
 
 ## 1. Universal Configuration Contract (`StudyAreaConfig`)
 
-Any user can adapt the full pipeline to any forest landscape on Earth by modifying a single configuration (`configs/study_areas.yaml`, a custom YAML file, or the Colab `@param` form in Notebook 00):
+Any user can adapt the full pipeline to any forest landscape on Earth by modifying a single configuration (the packaged `src/dfi/presets/study_areas.yaml`, a custom YAML file referenced by `DFI_PRESETS_PATH`, or the Colab `@param` form in Notebook 00):
 
 - **Bounding Box (`bbox`):** `[west, south, east, north]` in WGS84 (EPSG:4326). Recommended size is **15–25 km across** (~20,000–60,000 ha) for fast execution within free Google Colab RAM (12 GB). A built-in guard prevents accidental continental queries (`> 2,500 km^2`) unless `allow_large_area=True`.
 - **Automatic Metric Projection (`utm_epsg`):** Computed automatically from the bounding-box centroid (`EPSG:32601–32660` Northern Hemisphere, `EPSG:32701–32760` Southern Hemisphere) so all areas (hectares), buffers, edge distances, and graph connectivity edges are metrically exact anywhere on Earth.
@@ -33,3 +33,14 @@ Any user can adapt the full pipeline to any forest landscape on Earth by modifyi
 2. **`waterloo_grand_river`:** Fragmented Carolinian–Mixedwood corridor along the Grand River watershed in Southern Ontario.
 3. **`cascadia_mckenzie_fire`:** Post-wildfire temperate coniferous forest recovery benchmark (2020 Holiday Farm Fire zone, Oregon, USA).
 4. **`atlantic_forest_serra_do_mar`:** Fragmented tropical/subtropical Mata Atlântica biodiversity hotspot (Brazil — Southern Hemisphere seasonal testbed).
+
+## Local Data Overlays (Any Study Area)
+
+`StudyAreaConfig.optional_local_layers` maps a short key to a vector file (`"path"` or
+`"path::attribute"`). `dfi.local_layers.attach_local_layers()` summarizes each layer per planning
+unit: polygons → coverage fraction plus area-weighted (numeric) or dominant (categorical)
+attribute; lines → length density (m/ha); points → counts and density (e.g., individual trees).
+Examples: Region of Waterloo managed forest tracts and environmentally sensitive policy areas,
+municipal tree inventories, Ontario natural-heritage layers, land tenure, or community-defined
+priorities. Local layers are context for analysis and optimization; they are not ML predictors,
+so they cannot leak into model evaluation.

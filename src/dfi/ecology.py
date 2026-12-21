@@ -12,7 +12,6 @@ metric hexagonal planning-unit dataset with:
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +30,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 
 from dfi.config import StudyAreaConfig
+from dfi.utils import log_experiment, write_json
 
 # Landscape movement resistance weights by ESA WorldCover class (1 = lowest cost).
 # Higher values represent greater movement friction for forest-dependent species.
@@ -899,6 +899,108 @@ def assign_spatial_blocks(
     return gdf
 
 
+def morans_i_correlogram(
+    units_gdf: gpd.GeoDataFrame,
+    column: str,
+    distances_m: np.ndarray | None = None,
+    max_units: int = 2500,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Distance-band Moran's I correlogram for any landscape size or grid resolution.
+
+    Distance bands default to multiples of the planning-unit spacing up to half
+    the landscape extent. Large landscapes are randomly subsampled to
+    ``max_units`` so the pairwise computation stays fast in free Colab.
+    """
+    sub = units_gdf[["centroid_x", "centroid_y", column]].dropna()
+    if len(sub) > max_units:
+        sub = sub.sample(n=max_units, random_state=seed)
+    xy = sub[["centroid_x", "centroid_y"]].to_numpy(dtype=np.float64)
+    vals = sub[column].to_numpy(dtype=np.float64)
+    if len(vals) < 20 or float(np.var(vals)) <= 0:
+        return pd.DataFrame(columns=["distance_m", "morans_i", "n_pairs"])
+
+    tree = cKDTree(xy)
+    spacing = float(np.median(tree.query(xy, k=2)[0][:, 1]))
+    extent = float(max(np.ptp(xy[:, 0]), np.ptp(xy[:, 1])))
+    if distances_m is None:
+        upper = max(2.0 * spacing, 0.5 * extent)
+        distances_m = np.unique(np.geomspace(max(spacing * 1.2, 1.0), upper, num=14).round(0))
+
+    z = vals - vals.mean()
+    denom = float(np.dot(z, z)) / len(z)
+    rows: list[dict[str, float]] = []
+    lower = 0.0
+    for upper_d in distances_m:
+        pairs = tree.query_pairs(r=float(upper_d), output_type="ndarray")
+        if len(pairs):
+            d = np.hypot(*(xy[pairs[:, 0]] - xy[pairs[:, 1]]).T)
+            pairs = pairs[d > lower]
+        n_pairs = len(pairs)
+        if n_pairs:
+            moran = float(np.mean(z[pairs[:, 0]] * z[pairs[:, 1]]) / denom)
+            rows.append({"distance_m": float(upper_d), "morans_i": moran, "n_pairs": n_pairs})
+        lower = float(upper_d)
+    return pd.DataFrame(rows)
+
+
+def recommend_spatial_cv_design(
+    units_gdf: gpd.GeoDataFrame,
+    columns: tuple[str, ...] = ("forest_frac", "ndvi_base", "elev_mean_m"),
+    n_folds: int = 5,
+    autocorr_threshold: float = 0.10,
+    min_blocks_per_fold: int = 3,
+) -> dict[str, Any]:
+    """Data-driven spatial block size and buffer for *any* study area (Roberts et al. 2017).
+
+    A fixed 3 km block is too small for smooth, large landscapes (leakage) and
+    too large for small custom bounding boxes (too few blocks to form balanced
+    folds). This estimates the spatial autocorrelation range of key predictors
+    (the first distance band at which Moran's I drops below
+    ``autocorr_threshold``), uses it as the block size, and then caps the block
+    so each fold still receives at least ``min_blocks_per_fold`` blocks. The
+    recommended CV buffer is half the block size, at least two planning units.
+
+    Returns a dict with ``block_size_m``, ``buffer_m``, ``autocorr_range_m``,
+    ``n_blocks_expected``, a fold count the landscape can support (``n_folds``)
+    and the per-column ranges, so the choice is auditable. When
+    ``block_capped_for_fold_balance`` is True the landscape is smaller than its
+    own autocorrelation range: report spatial-CV skill as optimistic.
+    """
+    xy = units_gdf[["centroid_x", "centroid_y"]].to_numpy(dtype=np.float64)
+    spacing = float(np.median(cKDTree(xy).query(xy, k=2)[0][:, 1])) if len(xy) > 2 else 250.0
+    area_m2 = float(np.ptp(xy[:, 0]) * np.ptp(xy[:, 1])) if len(xy) > 2 else spacing**2
+
+    ranges: dict[str, float] = {}
+    for col in columns:
+        if col not in units_gdf.columns:
+            continue
+        cg = morans_i_correlogram(units_gdf, col)
+        if cg.empty:
+            continue
+        below = cg[cg["morans_i"] < autocorr_threshold]
+        ranges[col] = float(below["distance_m"].iloc[0]) if len(below) else float(cg["distance_m"].max())
+
+    autocorr_range = float(np.median(list(ranges.values()))) if ranges else 3000.0
+    max_block = float(np.sqrt(area_m2 / max(1, n_folds * min_blocks_per_fold)))
+    block = float(np.clip(autocorr_range, 4.0 * spacing, max(4.0 * spacing, max_block)))
+    block = float(np.round(block / 50.0) * 50.0)
+    buffer_m = float(max(2.0 * spacing, 0.5 * block))
+    n_blocks = int(max(1.0, np.ceil(np.ptp(xy[:, 0]) / block) * np.ceil(np.ptp(xy[:, 1]) / block)))
+    return {
+        "block_size_m": block,
+        "buffer_m": round(buffer_m, 0),
+        "autocorr_range_m": round(autocorr_range, 0),
+        "autocorr_range_by_column_m": {k: round(v, 0) for k, v in ranges.items()},
+        "block_capped_for_fold_balance": bool(autocorr_range > max_block),
+        "n_blocks_expected": n_blocks,
+        "n_folds_requested": int(n_folds),
+        # Small landscapes cannot support many spatially separated folds
+        "n_folds": int(min(n_folds, max(2, n_blocks // min_blocks_per_fold))),
+        "unit_spacing_m": round(spacing, 1),
+    }
+
+
 def compute_morans_i(
     units_gdf: gpd.GeoDataFrame,
     column: str,
@@ -956,7 +1058,14 @@ def save_ecology_baseline(
     units_gdf.to_parquet(units_path)
     if len(patches_gdf) > 0:
         patches_gdf.to_parquet(patches_path)
-    summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    write_json(summary_path, summary_payload)
+    log_experiment(
+        out_dir,
+        "phase1_spatial_features",
+        params={"config": cfg.to_dict(), "spatial_cv": summary_payload.get("spatial_cv")},
+        metrics={k: summary_payload.get(k) for k in ("n_units", "n_candidate_units", "total_restorable_ha")},
+        artifacts=[units_path, summary_path],
+    )
 
     return {
         "planning_units": units_path,

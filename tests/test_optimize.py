@@ -129,3 +129,89 @@ def test_epsilon_constraint_frontier_and_nsga2_and_uq_robustness() -> None:
     assert set(rob_df["robustness_tier"]).issubset(
         {"robust_no_regret", "uncertain_sensitive", "rarely_selected"}
     )
+
+
+def test_stakeholder_feedback_becomes_constraints() -> None:
+    import pytest
+
+    from dfi.optimize import FEEDBACK_SCHEMA, apply_stakeholder_feedback
+
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=40))
+    excluded = cands["unit_id"].iloc[:5].astype(int).tolist()
+    feedback = {
+        "schema": FEEDBACK_SCHEMA,
+        "proposal_name": "Watershed Coalition",
+        "objective_weights": {"carbon": 1, "biodiversity": 3, "connectivity": 3, "resilience": 1},
+        "resource_constraints": {"max_budget": 90_000.0, "max_area_ha": 30.0, "max_labor_days": 600.0},
+        "carbon_mode": "cqr_lower_bound",
+        "excluded_unit_ids": excluded,
+    }
+    out, cons, weights, prov = apply_stakeholder_feedback(cands, feedback)
+    assert len(out) == len(cands) - 5
+    assert not out["unit_id"].isin(excluded).any()
+    assert (out["b_carbon_tco2e"] == out["b_carbon_tco2e_low"]).all()
+    assert cons.max_budget == 90_000.0 and cons.max_area_ha == 30.0
+    assert abs(sum(weights.values()) - 1.0) < 1e-9 and weights["biodiversity"] == 0.375
+    assert prov["n_units_excluded_by_feedback"] == 5
+
+    solutions, _, _ = run_scenarios_a_through_e(out, cons)
+    for sol in solutions.values():
+        assert sol.total_cost <= 90_000.0 + 1e-6
+        assert not set(sol.selected_unit_ids) & set(excluded)
+
+    with pytest.raises(ValueError):
+        apply_stakeholder_feedback(cands, {"schema": "unknown"})
+
+
+def test_resource_caps_scale_with_any_landscape() -> None:
+    import pandas as pd
+
+    from dfi.optimize import ResourceConstraints, calibrate_mature_forest_agb
+
+    small = pd.DataFrame({"restorable_area_ha": [2.0] * 40, "unit_cost": [8000.0] * 40, "unit_labor_days": [28.0] * 40})
+    large = pd.DataFrame({"restorable_area_ha": [5.0] * 4000, "unit_cost": [20000.0] * 4000, "unit_labor_days": [70.0] * 4000})
+    c_small = ResourceConstraints.scaled_to_landscape(small, area_share=0.25)
+    c_large = ResourceConstraints.scaled_to_landscape(large, area_share=0.25)
+    assert c_small.max_area_ha == 20.0 and c_large.max_area_ha == 5000.0
+    assert c_small.max_budget == 80_000.0 and c_large.max_labor_days == 70_000.0
+
+    # Caps bind on a real candidate table, so trade-offs between scenarios stay visible
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=40))
+    caps = ResourceConstraints.scaled_to_landscape(cands, area_share=0.3)
+    sols, _, _ = run_scenarios_a_through_e(cands, caps)
+    assert all(0 < s.n_units_selected < len(cands) for s in sols.values())
+
+    tropical = {"audit": {"chloris_biomass_prior": {"regional_mean_agb_mg_per_ha": 190.0},
+                          "worldcover": {"existing_forest_pct": 80.0}}}
+    agb, basis = calibrate_mature_forest_agb(tropical)
+    assert agb > 300.0 and basis.startswith("chloris")  # no longer capped at temperate 220
+    assert calibrate_mature_forest_agb(None)[0] == 110.0
+
+
+def test_extra_resource_caps_and_community_scenario_f() -> None:
+    from dfi.optimize import COMMUNITY_OBJECTIVE_COL, ResourceConstraints
+
+    raw = _synthetic_candidates_with_tradeoffs(n=40)
+    # A community-supplied priority layer (attached via dfi.local_layers in practice)
+    raw["local_community_priorities_priority"] = np.where(raw["unit_id"] % 5 == 0, 5.0, 1.0)
+    cands = build_candidate_optimization_table(
+        raw, community_priority_col="local_community_priorities_priority"
+    )
+    assert {"unit_water_m3", "unit_seedlings", COMMUNITY_OBJECTIVE_COL}.issubset(cands.columns)
+
+    caps = ResourceConstraints(
+        max_budget=180_000.0,
+        max_area_ha=50.0,
+        max_labor_days=750.0,
+        extra_caps={"water_m3": 250.0, "seedlings": 30_000.0},
+    )
+    solutions, summary, jaccard = run_scenarios_a_through_e(cands, caps)
+    assert "scenario_f_community" in solutions and jaccard.shape == (6, 6)
+    assert (summary["water_m3_used"] <= 250.0 + 1e-6).all()
+    assert (summary["seedlings_used"] <= 30_000.0 + 1e-6).all()
+    f = solutions["scenario_f_community"]
+    assert all(f.community_priority_ha_eq >= s.community_priority_ha_eq - 1e-9 for s in solutions.values())
+
+    # Without a community layer there is no Scenario F (dfi never invents community priorities)
+    plain, _, _ = run_scenarios_a_through_e(build_candidate_optimization_table(raw), caps)
+    assert "scenario_f_community" not in plain

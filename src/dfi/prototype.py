@@ -33,6 +33,7 @@ import plotly.graph_objects as go
 from scipy.optimize import Bounds, LinearConstraint, milp
 
 from dfi.config import COMPUTE_REGIONS, StudyAreaConfig
+from dfi.footprint import extract_layer3_cost_tag
 from dfi.governance import (
     DEFAULT_REGIME_SPECS,
     GovernanceParams,
@@ -47,9 +48,19 @@ from dfi.governance import (
     evaluate_ocap_care_readiness,
     solve_governance_regime,
 )
-from dfi.optimize import OBJECTIVE_COLS, ResourceConstraints
+from dfi.optimize import (
+    COMMUNITY_OBJECTIVE_COL,
+    FEEDBACK_SCHEMA,
+    OBJECTIVE_COLS,
+    ResourceConstraints,
+    append_extra_cap_rows,
+)
+from dfi.utils import milp_solution_status, to_jsonable, write_json
 
 REGIME_BY_ID: dict[str, RegimeSpec] = {s.regime_id: s for s in DEFAULT_REGIME_SPECS}
+
+#: File written into ``data/processed/<study_id>/`` to close the feedback loop (read by Notebook 05)
+FEEDBACK_FILENAME = "stakeholder_feedback.json"
 
 
 @dataclass
@@ -88,6 +99,10 @@ class StakeholderPreferences:
     apply_fpic_sovereignty_mask: bool = False
     exclude_grassland_dominant_units: bool = False
     compute_region: str | None = None
+    #: Weight on community-defined priorities (only used when a community layer is attached)
+    w_community: float = 0.0
+    #: Extra finite resource caps, e.g. ``{"water_m3": 2500.0, "seedlings": 400_000}``
+    extra_caps: dict[str, float] = field(default_factory=dict)
 
     def normalized_weights(self) -> dict[str, float]:
         raw = {
@@ -96,9 +111,11 @@ class StakeholderPreferences:
             "connectivity": max(0.0, float(self.w_connectivity)),
             "resilience": max(0.0, float(self.w_resilience)),
         }
+        if float(self.w_community) > 0:
+            raw["community"] = float(self.w_community)
         total = sum(raw.values())
         if total <= 1e-12:
-            return {k: 0.25 for k in raw}
+            return {k: 0.25 for k in OBJECTIVE_COLS}
         return {k: v / total for k, v in raw.items()}
 
 
@@ -111,6 +128,7 @@ class SessionComputeLedger:
     upstream_model_name: str = "LightGBM"
     upstream_train_energy_wh: float = 0.036
     upstream_cnn_energy_wh: float = 2.75
+    upstream_cost_source: str = "documented_fallback_defaults"
     n_reoptimizations: int = 0
     total_solve_sec: float = 0.0
     cumulative_energy_wh: float = 0.0
@@ -168,6 +186,7 @@ class DeliberationProposal:
     result: RegimeResult
     selected_mask_full: np.ndarray
     fpic_excluded_mask_full: np.ndarray
+    grassland_excluded_mask_full: np.ndarray
     n_eligible_after_filters: int
     n_fpic_excluded: int
     n_grassland_excluded: int
@@ -175,6 +194,14 @@ class DeliberationProposal:
     jaccard_vs_regimes: dict[str, float]
     assumptions_statement: str
     compute_tag: dict[str, Any]
+
+
+def load_feedback_constraints(study_dir: str | Path) -> dict[str, Any] | None:
+    """Load ``stakeholder_feedback.json`` from a study folder (``None`` if absent)."""
+    path = Path(study_dir) / FEEDBACK_FILENAME
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def discover_processed_studies(processed_root: str | Path) -> list[str]:
@@ -265,23 +292,54 @@ def load_study_bundle(study_dir: str | Path) -> StudyDataBundle:
     )
 
 
+def landscape_resource_ranges(
+    bundle: StudyDataBundle,
+    default_area_share: float = 0.25,
+) -> dict[str, dict[str, float]]:
+    """Landscape-scaled default caps and slider ranges for any study area.
+
+    Defaults reuse the caps Phase 5 saved for this study area when available,
+    otherwise :meth:`ResourceConstraints.scaled_to_landscape`. Slider ranges
+    run from ~2% to 100% of the eligible restorable area (and the matching
+    budget/labor), so the interface is meaningful whether the landscape has
+    80 ha or 80,000 ha of restoration candidates.
+
+    Returns ``{"defaults": {...}, "ranges": {key: {"min", "max", "step"}}}``
+    with keys ``max_budget``, ``max_area_ha``, ``max_labor_days``.
+    """
+    cands = bundle.candidates
+    full = ResourceConstraints.scaled_to_landscape(cands, area_share=1.0)
+    auto = ResourceConstraints.scaled_to_landscape(cands, area_share=default_area_share)
+    saved: dict[str, Any] = {}
+    opt_summary = bundle.study_dir / "restoration_optimizer_summary.json"
+    if opt_summary.exists():
+        try:
+            saved = json.loads(opt_summary.read_text(encoding="utf-8")).get("constraints", {}) or {}
+        except (json.JSONDecodeError, OSError):
+            saved = {}
+
+    out_defaults: dict[str, float] = {}
+    out_ranges: dict[str, dict[str, float]] = {}
+    for key in ("max_budget", "max_area_ha", "max_labor_days"):
+        upper = float(getattr(full, key))
+        default = float(saved.get(key, getattr(auto, key)))
+        step = float(10 ** max(0, int(np.floor(np.log10(max(upper, 1.0)))) - 2))
+        lo = max(step, round(0.02 * upper / step) * step)
+        hi = max(upper, default)
+        out_defaults[key] = float(np.clip(default, lo, hi))
+        out_ranges[key] = {"min": lo, "max": hi, "step": step}
+    return {"defaults": out_defaults, "ranges": out_ranges}
+
+
 def create_session_ledger(bundle: StudyDataBundle) -> SessionComputeLedger:
     """Initialize a Layer 3 SessionComputeLedger anchored to Phase 4 audit metrics."""
-    l3 = bundle.layer3_summary
-    rec_model = str(l3.get("recommended_model", "LightGBM"))
-    lgbm_wh = 0.036
-    cnn_wh = 2.75
-    for row in l3.get("model_table", []):
-        name = str(row.get("model", ""))
-        if name == rec_model and "total_energy_wh" in row:
-            lgbm_wh = float(row["total_energy_wh"])
-        if name == "PyTorchPatchCNN" and "total_energy_wh" in row:
-            cnn_wh = float(row["total_energy_wh"])
+    tag = extract_layer3_cost_tag(bundle.layer3_summary)
     return SessionComputeLedger(
         compute_region=bundle.cfg.compute_region,
-        upstream_model_name=rec_model,
-        upstream_train_energy_wh=lgbm_wh,
-        upstream_cnn_energy_wh=cnn_wh,
+        upstream_model_name=tag["model"],
+        upstream_train_energy_wh=float(tag["energy_wh"]),
+        upstream_cnn_energy_wh=float(tag["max_model_energy_wh"]),
+        upstream_cost_source=str(tag["source"]),
     )
 
 
@@ -305,7 +363,9 @@ def build_assumptions_statement(
         "weighted_preferences": (
             f"stakeholder-weighted priorities (Carbon {w['carbon']:.0%}, "
             f"Biodiversity {w['biodiversity']:.0%}, Connectivity {w['connectivity']:.0%}, "
-            f"Resilience {w['resilience']:.0%})"
+            f"Resilience {w['resilience']:.0%}"
+            + (f", Community-defined {w['community']:.0%}" if "community" in w else "")
+            + ")"
         ),
         "minimax_balanced": "exact Augmented Minimax Chebyshev parity across all 4 ecological objectives",
         "regime_default": f"canonical institutional objective of {spec.label}",
@@ -346,7 +406,9 @@ def build_assumptions_statement(
         f"'{spec.label}' (discount rate {spec.discount_rate:.1%}, daily wage ${spec.daily_wage:.0f}, "
         f"{spec.public_funding_share:.0%} public financing, {spec.local_retention_share:.0%} local wage retention), "
         f"resource caps (Budget <= ${prefs.max_budget:,.0f}, Area <= {prefs.max_area_ha:,.0f} ha, "
-        f"Labor <= {prefs.max_labor_days:,.0f} days), carbon price ${prefs.carbon_price_per_tco2e:.0f}/tCO2e, "
+        f"Labor <= {prefs.max_labor_days:,.0f} days"
+        + "".join(f", {k} <= {v:,.0f}" for k, v in prefs.extra_caps.items())
+        + f"), carbon price ${prefs.carbon_price_per_tco2e:.0f}/tCO2e, "
         f"{strat_desc}, {carbon_mode}, {equity_clause}, {fpic_clause}{grass_clause} — "
         f"this strategy produces {result.n_units_selected} selected restoration units ({result.total_area_ha:.1f} ha), "
         f"predicted 30-yr carbon of {result.carbon_tco2e_mid:,.0f} tCO2e "
@@ -410,6 +472,7 @@ def _solve_custom_minimax(
         a_rows.append(row_card)
         lbs.append(float(constraints.min_units))
         ubs.append(float(n))
+        append_extra_cap_rows(a_rows, lbs, ubs, cands, constraints, n_aux_vars=1)
 
         for obj_key, col in obj_col_map.items():
             row = np.zeros(n_vars, dtype=np.float64)
@@ -447,9 +510,9 @@ def _solve_custom_minimax(
         return np.vstack(a_rows), np.array(lbs), np.array(ubs)
 
     for inc_eq, inc_zone, tag in [
-        (True, True, "optimal"),
-        (True, False, "optimal_relaxed_zone_cap"),
-        (False, False, "optimal_relaxed_equity"),
+        (True, True, ""),
+        (True, False, "_relaxed_zone_cap"),
+        (False, False, "_relaxed_equity"),
     ]:
         a_mat, lb_arr, ub_arr = _build_rows(inc_eq, inc_zone)
         res = milp(
@@ -459,8 +522,9 @@ def _solve_custom_minimax(
             constraints=[LinearConstraint(a_mat, lb=lb_arr, ub=ub_arr)],
             options={"mip_rel_gap": 0.005, "time_limit": 6.0},
         )
-        if res.x is not None and res.status in (0, 1):
-            return np.round(res.x[:n]).astype(bool), tag
+        status = milp_solution_status(res)
+        if status is not None:
+            return np.round(res.x[:n]).astype(bool), f"{status}{tag}"
     return np.zeros(n, dtype=bool), "infeasible"
 
 
@@ -520,6 +584,7 @@ def reoptimize_from_stakeholder_preferences(
         max_budget=float(prefs.max_budget),
         max_area_ha=float(prefs.max_area_ha),
         max_labor_days=float(prefs.max_labor_days),
+        extra_caps=dict(prefs.extra_caps),
     )
     gov_params = GovernanceParams(
         carbon_price_per_tco2e=float(prefs.carbon_price_per_tco2e),
@@ -577,6 +642,15 @@ def reoptimize_from_stakeholder_preferences(
             + weights["resilience"]
             * (sub_cands["b_resilience_ha_eq"].to_numpy(dtype=np.float64) / bundle.eco_maxima["resilience"])
         )
+        if weights.get("community", 0.0) > 0:
+            if COMMUNITY_OBJECTIVE_COL not in sub_cands.columns:
+                raise ValueError(
+                    "w_community > 0 requires a community-supplied priority layer "
+                    "(attach it in Notebook 01 and rebuild candidates in Notebook 05)."
+                )
+            comm = sub_cands[COMMUNITY_OBJECTIVE_COL].to_numpy(dtype=np.float64)
+            # Scale-free: community total relative to a 20% landscape share, like other regimes
+            score = score + weights["community"] * comm / max(0.2 * float(np.maximum(comm, 0).sum()), 1e-9)
 
         # If Market Allocation is chosen with weighted preferences, honor its NPV viability screen
         ub_vars = None
@@ -601,6 +675,7 @@ def reoptimize_from_stakeholder_preferences(
                 float(constraints.max_labor_days),
                 float(n_sub),
             ]
+            append_extra_cap_rows(base_a, base_lb, base_ub, sub_cands, constraints)
 
             a_rows = list(base_a)
             lbs = list(base_lb)
@@ -689,6 +764,7 @@ def reoptimize_from_stakeholder_preferences(
         result=result,
         selected_mask_full=full_mask,
         fpic_excluded_mask_full=fpic_excl,
+        grassland_excluded_mask_full=grass_excl,
         n_eligible_after_filters=len(active_idx),
         n_fpic_excluded=int(fpic_excl.sum()),
         n_grassland_excluded=int(grass_excl.sum()),
@@ -697,6 +773,54 @@ def reoptimize_from_stakeholder_preferences(
         assumptions_statement=statement,
         compute_tag=compute_tag,
     )
+
+
+#: File (JSON Lines) collecting anonymous participatory-evaluation responses per study area
+EVALUATION_FILENAME = "participatory_evaluations.jsonl"
+
+#: Phase VI participatory-testing instrument: 5-point Likert items (1 = strongly disagree,
+#: 5 = strongly agree). Items marked ``reverse`` are worded so that agreement signals a
+#: problem (technocratic bias); they are reverse-scored in the summary.
+PARTICIPATORY_EVALUATION_ITEMS: tuple[dict[str, Any], ...] = (
+    {"id": "transparency", "text": "I can see which assumptions produced each scenario.", "reverse": False},
+    {"id": "uncertainty", "text": "I understand how uncertain the predictions are.", "reverse": False},
+    {"id": "tradeoffs", "text": "The prototype made the trade-offs between priorities clear.", "reverse": False},
+    {"id": "own_values", "text": "I could express the priorities that matter to my community.", "reverse": False},
+    {"id": "authority", "text": "The tool seemed to tell us what the right answer is.", "reverse": True},
+    {"id": "hidden_values", "text": "Important values were missing or hidden inside the model.", "reverse": True},
+    {"id": "compute_cost", "text": "I understood what computing resources the analysis required.", "reverse": False},
+    {"id": "trust", "text": "I would trust this tool to inform (not make) a public decision.", "reverse": False},
+)
+
+
+def summarize_participatory_evaluations(records: list[dict[str, Any]]) -> pd.DataFrame:
+    """Aggregate Likert responses per item (and per participant role) for the thesis report.
+
+    Reports n, mean, and the share of favorable answers after reverse-scoring
+    the technocratic-bias items, so higher always means *better* for democratic
+    deliberation.
+    """
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        for item in PARTICIPATORY_EVALUATION_ITEMS:
+            val = (rec.get("responses") or {}).get(item["id"])
+            if val is None:
+                continue
+            score = float(val)
+            if item["reverse"]:
+                score = 6.0 - score
+            rows.append({"item": item["id"], "role": rec.get("participant_role", "unspecified"), "score": score})
+    if not rows:
+        return pd.DataFrame(columns=["item", "role", "n", "mean_score", "favorable_share"])
+    df = pd.DataFrame(rows)
+    out = (
+        df.groupby(["item", "role"])["score"]
+        .agg(n="count", mean_score="mean", favorable_share=lambda x: float((x >= 4).mean()))
+        .reset_index()
+    )
+    out["mean_score"] = out["mean_score"].round(2)
+    out["favorable_share"] = out["favorable_share"].round(3)
+    return out
 
 
 class DeliberationSession:
@@ -831,6 +955,120 @@ class DeliberationSession:
 
         return "\n".join(lines)
 
+    def export_feedback_constraints(self, proposal_name: str | None = None) -> dict[str, Any]:
+        """Export a deliberated proposal as constraints for the next optimization pass.
+
+        Implements step 4 of the thesis feedback-loop architecture: stakeholder
+        preferences define *new constraints* (resource caps, upstream exclusions,
+        risk posture, objective weights) that Notebook 05 re-ingests via
+        :func:`dfi.optimize.apply_stakeholder_feedback`. Defaults to the most
+        recently bookmarked proposal.
+        """
+        if not self.proposals:
+            raise ValueError("Bookmark at least one proposal before exporting feedback.")
+        if proposal_name is None:
+            prop = self.proposals[-1]
+        else:
+            matches = [p for p in self.proposals if p.prefs.proposal_name == proposal_name]
+            if not matches:
+                raise KeyError(f"No bookmarked proposal named {proposal_name!r}.")
+            prop = matches[-1]
+
+        cands = self.bundle.candidates.reset_index(drop=True)
+        unit_ids = cands["unit_id"].to_numpy()
+        fpic_ids = unit_ids[prop.fpic_excluded_mask_full].astype(int).tolist()
+        grass_ids = unit_ids[prop.grassland_excluded_mask_full].astype(int).tolist()
+        prefs = prop.prefs
+        return to_jsonable(
+            {
+                "schema": FEEDBACK_SCHEMA,
+                "study_id": self.bundle.cfg.id,
+                "created_utc": pd.Timestamp.now(tz="UTC").isoformat(),
+                "proposal_name": prefs.proposal_name,
+                "regime_id": prefs.regime_id,
+                "optimization_strategy": prefs.optimization_strategy,
+                "objective_weights": prefs.normalized_weights(),
+                "resource_constraints": {
+                    "max_budget": prefs.max_budget,
+                    "max_area_ha": prefs.max_area_ha,
+                    "max_labor_days": prefs.max_labor_days,
+                    "extra_caps": dict(prefs.extra_caps),
+                },
+                "carbon_price_per_tco2e": prefs.carbon_price_per_tco2e,
+                "carbon_mode": (
+                    "cqr_lower_bound" if prefs.use_cqr_conservative_carbon else "median"
+                ),
+                "equity": {
+                    "min_canopy_deficit_share": prefs.min_canopy_deficit_share,
+                    "max_zone_area_share": prefs.max_zone_area_share,
+                },
+                "excluded_unit_ids": sorted(set(fpic_ids) | set(grass_ids)),
+                "exclusion_reasons": {
+                    "fpic_sovereignty": len(fpic_ids),
+                    "grassland_precaution": len(grass_ids),
+                    "fpic_mode": prop.fpic_meta.get("mode"),
+                    "fpic_is_illustrative": bool(prop.fpic_meta.get("is_illustrative_boundary")),
+                },
+                "deliberated_selected_unit_ids": prop.result.selected_unit_ids,
+                "assumptions_statement": prop.assumptions_statement,
+                "compute_tag": prop.compute_tag,
+            }
+        )
+
+    def save_feedback_constraints(
+        self, proposal_name: str | None = None, path: str | Path | None = None
+    ) -> Path:
+        """Write :meth:`export_feedback_constraints` to ``<study_dir>/stakeholder_feedback.json``."""
+        target = Path(path) if path else self.bundle.study_dir / FEEDBACK_FILENAME
+        return write_json(target, self.export_feedback_constraints(proposal_name))
+
+    def record_participant_evaluation(
+        self,
+        responses: dict[str, int],
+        participant_role: str = "unspecified",
+        comments: str = "",
+        proposal_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Store one anonymous participatory-testing response (Phase VI).
+
+        ``responses`` maps :data:`PARTICIPATORY_EVALUATION_ITEMS` ids to 1-5
+        Likert scores. No names or contact details are collected; the role is a
+        self-described category (e.g., "resident", "conservation authority",
+        "union member"). Records are appended to
+        ``<study_dir>/participatory_evaluations.jsonl``. Human-participant
+        research requires research-ethics-board approval before use.
+        """
+        valid_ids = {item["id"] for item in PARTICIPATORY_EVALUATION_ITEMS}
+        unknown = set(responses) - valid_ids
+        if unknown:
+            raise KeyError(f"Unknown evaluation items: {sorted(unknown)}")
+        for key, val in responses.items():
+            if int(val) != val or not 1 <= int(val) <= 5:
+                raise ValueError(f"Item {key!r} must be an integer Likert score 1-5, got {val!r}.")
+        record = to_jsonable(
+            {
+                "study_id": self.bundle.cfg.id,
+                "timestamp_utc": pd.Timestamp.now(tz="UTC").isoformat(),
+                "participant_role": str(participant_role).strip() or "unspecified",
+                "proposal_name": proposal_name,
+                "responses": {k: int(v) for k, v in responses.items()},
+                "comments": str(comments).strip(),
+                "n_proposals_viewed": len(self.proposals),
+            }
+        )
+        path = self.bundle.study_dir / EVALUATION_FILENAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+        return record
+
+    def load_participant_evaluations(self) -> list[dict[str, Any]]:
+        """Read all participatory-evaluation records for this study area."""
+        path = self.bundle.study_dir / EVALUATION_FILENAME
+        if not path.exists():
+            return []
+        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
     def export_briefing_json(self) -> str:
         payload = {
             "study_id": self.bundle.cfg.id,
@@ -861,7 +1099,7 @@ class DeliberationSession:
                 for p in self.proposals
             ],
         }
-        return json.dumps(payload, indent=2)
+        return json.dumps(to_jsonable(payload), indent=2, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1095,6 +1333,52 @@ def build_equity_livelihood_figure(
     return fig
 
 
+def _add_vector_layer(
+    fmap: folium.Map,
+    gdf_wgs: gpd.GeoDataFrame,
+    layer_name: str,
+    fill_color: str,
+    *,
+    line_color: str | None = None,
+    fill_opacity: float = 0.55,
+    weight: float = 0.8,
+    show: bool = True,
+    tooltip_fields: dict[str, str] | None = None,
+) -> None:
+    """Add one vectorized GeoJSON layer (a single feature collection per layer).
+
+    Rendering one GeoJSON object per layer (instead of one per hexagon) keeps
+    the map responsive for landscapes with thousands of planning units.
+    """
+    fields = {k: v for k, v in (tooltip_fields or {}).items() if k in gdf_wgs.columns}
+    keep = list(fields) + ["geometry"]
+    sub = gdf_wgs[keep].copy()
+    for col in fields:
+        if pd.api.types.is_float_dtype(sub[col]):
+            sub[col] = sub[col].round(3)
+        elif not pd.api.types.is_numeric_dtype(sub[col]):
+            sub[col] = sub[col].astype(str)
+    fg = folium.FeatureGroup(name=f"{layer_name} ({len(sub)} units)", show=show)
+    if len(sub) > 0:
+        style = {
+            "fillColor": fill_color,
+            "color": line_color or fill_color,
+            "weight": weight,
+            "fillOpacity": fill_opacity,
+        }
+        folium.GeoJson(
+            sub.to_json(),
+            name=layer_name,
+            style_function=lambda _f, st=style: st,
+            tooltip=(
+                folium.GeoJsonTooltip(fields=list(fields), aliases=list(fields.values()))
+                if fields
+                else None
+            ),
+        ).add_to(fg)
+    fg.add_to(fmap)
+
+
 def build_proposal_folium_map(
     bundle: StudyDataBundle,
     proposal: DeliberationProposal,
@@ -1103,82 +1387,86 @@ def build_proposal_folium_map(
     """Build an interactive Folium spatial map comparing the active proposal vs. a baseline."""
     cands_wgs = bundle.candidates.to_crs(epsg=4326).reset_index(drop=True)
     center = [float(bundle.cfg.centroid_lat), float(bundle.cfg.centroid_lon)]
-    m = folium.Map(location=center, zoom_start=11, tiles="OpenStreetMap")
+    m = folium.Map(location=center, zoom_start=11, tiles="OpenStreetMap", control_scale=True)
 
     active_m = proposal.selected_mask_full
     fpic_m = proposal.fpic_excluded_mask_full
 
+    unit_tooltip = {
+        "unit_id": "Unit",
+        "restoration_pathway": "Pathway",
+        "b_carbon_tco2e": "Carbon mid (tCO2e)",
+        "b_carbon_tco2e_low": "Carbon 90% low",
+        "b_carbon_tco2e_high": "Carbon 90% high",
+        "b_connectivity_dpc": "Connectivity dPC",
+        "robustness_tier": "Robustness",
+    }
+
     # Optional FPIC excluded boundary layer
     if np.any(fpic_m):
-        tag = " (Illustrative Sensitivity Test)" if proposal.fpic_meta.get("is_illustrative_boundary") else " (Nation GeoJSON)"
-        fg_fpic = folium.FeatureGroup(name=f"Upstream FPIC Excluded Zone{tag}", show=True)
-        for _, row in cands_wgs.loc[fpic_m].iterrows():
-            folium.GeoJson(
-                row.geometry.__geo_interface__,
-                style_function=lambda _f: {
-                    "fillColor": "#6b7280",
-                    "color": "#374151",
-                    "weight": 0.6,
-                    "fillOpacity": 0.40,
-                },
-                tooltip=f"Unit {int(row['unit_id'])} | Upstream FPIC Excluded (No Consent)",
-            ).add_to(fg_fpic)
-        fg_fpic.add_to(m)
+        tag = (
+            " (Illustrative Sensitivity Test)"
+            if proposal.fpic_meta.get("is_illustrative_boundary")
+            else " (Nation GeoJSON)"
+        )
+        _add_vector_layer(
+            m,
+            cands_wgs.loc[fpic_m],
+            f"Upstream FPIC Excluded Zone{tag}",
+            "#6b7280",
+            line_color="#374151",
+            fill_opacity=0.40,
+            weight=0.6,
+            tooltip_fields={"unit_id": "Unit (excluded upstream: no consent)"},
+        )
 
     # Canopy-deficit backdrop
     if "is_canopy_deficit_community" in cands_wgs.columns:
-        fg_def = folium.FeatureGroup(name="Canopy-Deficit Communities (<30% 1km Canopy)", show=False)
-        for _, row in cands_wgs[cands_wgs["is_canopy_deficit_community"]].iterrows():
-            folium.GeoJson(
-                row.geometry.__geo_interface__,
-                style_function=lambda _f: {
-                    "fillColor": "#facc15",
-                    "color": "#ca8a04",
-                    "weight": 0.5,
-                    "fillOpacity": 0.30,
-                },
-                tooltip=(
-                    f"Unit {int(row['unit_id'])} | 1km Canopy: {row['local_forest_1km']:.0%} | "
-                    f"Urban Dist: {row['dist_to_urban_m']:.0f} m"
-                ),
-            ).add_to(fg_def)
-        fg_def.add_to(m)
+        _add_vector_layer(
+            m,
+            cands_wgs[cands_wgs["is_canopy_deficit_community"].fillna(False).astype(bool)],
+            "Canopy-Deficit Communities (<30% 1km Canopy)",
+            "#facc15",
+            line_color="#ca8a04",
+            fill_opacity=0.30,
+            weight=0.5,
+            show=False,
+            tooltip_fields={
+                "unit_id": "Unit",
+                "local_forest_1km": "1 km canopy share",
+                "dist_to_urban_m": "Distance to built-up (m)",
+            },
+        )
 
     # Spatial diff vs. optional reference governance regime
     comp_col = f"sel_{compare_regime_id}" if compare_regime_id else None
     has_comp = bool(comp_col and comp_col in cands_wgs.columns)
-    comp_label = REGIME_BY_ID[compare_regime_id].short_label if (compare_regime_id in REGIME_BY_ID) else "Comparison"
+    comp_label = (
+        REGIME_BY_ID[compare_regime_id].short_label
+        if (compare_regime_id in REGIME_BY_ID)
+        else "Comparison"
+    )
 
     if has_comp:
         comp_m = cands_wgs[comp_col].fillna(False).to_numpy(dtype=bool)
         layers = [
-            ("Shared Consensus (Active + Reference)", active_m & comp_m, "#16a34a", True),
-            (f"Only Active Proposal ({proposal.prefs.proposal_name})", active_m & (~comp_m), "#7c3aed", True),
-            (f"Only {comp_label} Baseline", (~active_m) & comp_m, "#dc2626", True),
+            ("Shared Consensus (Active + Reference)", active_m & comp_m, "#16a34a"),
+            (f"Only Active Proposal ({proposal.prefs.proposal_name})", active_m & (~comp_m), "#7c3aed"),
+            (f"Only {comp_label} Baseline", (~active_m) & comp_m, "#dc2626"),
         ]
     else:
-        layers = [(f"Active Proposal ({proposal.prefs.proposal_name})", active_m, "#7c3aed", True)]
+        layers = [(f"Active Proposal ({proposal.prefs.proposal_name})", active_m, "#7c3aed")]
 
-    for layer_name, lmask, hex_col, show_init in layers:
-        sub = cands_wgs.loc[lmask]
-        fg = folium.FeatureGroup(name=f"{layer_name} ({len(sub)} units)", show=show_init)
-        for _, row in sub.iterrows():
-            rob = row.get("robustness_tier", "n/a")
-            folium.GeoJson(
-                row.geometry.__geo_interface__,
-                style_function=lambda _f, c=hex_col: {
-                    "fillColor": c,
-                    "color": c,
-                    "weight": 0.9,
-                    "fillOpacity": 0.58,
-                },
-                tooltip=(
-                    f"{layer_name} | Unit {int(row['unit_id'])} | {row['restoration_pathway']} | "
-                    f"Carbon: {row['b_carbon_tco2e']:.0f} [{row['b_carbon_tco2e_low']:.0f}-{row['b_carbon_tco2e_high']:.0f}] tCO2e | "
-                    f"dPC: {row['b_connectivity_dpc']:.3f} | Robustness: {rob}"
-                ),
-            ).add_to(fg)
-        fg.add_to(m)
+    for layer_name, lmask, hex_col in layers:
+        _add_vector_layer(
+            m,
+            cands_wgs.loc[lmask],
+            layer_name,
+            hex_col,
+            fill_opacity=0.58,
+            weight=0.9,
+            tooltip_fields=unit_tooltip,
+        )
 
     folium.LayerControl(collapsed=False).add_to(m)
     return m

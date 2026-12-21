@@ -196,3 +196,27 @@ def test_spatial_blocks_and_morans_i() -> None:
     blocked = assign_spatial_blocks(gdf, block_size_m=500.0, n_folds=4)
     assert blocked["spatial_cv_fold"].nunique() == 4
     assert blocked["spatial_block_id"].nunique() >= 12
+
+
+def test_spatial_cv_design_adapts_to_landscape_size_and_smoothness() -> None:
+    import pandas as pd
+
+    from dfi.ecology import recommend_spatial_cv_design
+
+    rng = np.random.default_rng(0)
+
+    def _grid(n: int, smooth_m: float) -> pd.DataFrame:
+        xs, ys = np.meshgrid(np.arange(n) * 250.0, np.arange(n) * 250.0)
+        x, y = xs.ravel(), ys.ravel()
+        f = np.sin(x / smooth_m) + np.cos(y / smooth_m) + rng.normal(0, 0.2, len(x))
+        return pd.DataFrame({"centroid_x": x, "centroid_y": y, "forest_frac": f})
+
+    rough = recommend_spatial_cv_design(_grid(40, 400.0), columns=("forest_frac",))
+    smooth = recommend_spatial_cv_design(_grid(40, 3000.0), columns=("forest_frac",))
+    tiny = recommend_spatial_cv_design(_grid(12, 400.0), columns=("forest_frac",))
+
+    assert smooth["autocorr_range_m"] > rough["autocorr_range_m"]
+    assert smooth["block_size_m"] >= rough["block_size_m"]
+    assert all(d["block_size_m"] >= 4 * 250.0 for d in (rough, smooth, tiny))
+    assert all(d["buffer_m"] >= 500.0 for d in (rough, smooth, tiny))
+    assert tiny["n_folds"] < 5  # a ~3 km box cannot support 5 separated folds

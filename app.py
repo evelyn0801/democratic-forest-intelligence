@@ -12,6 +12,7 @@ constraints, and governance choices.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -25,9 +26,10 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from dfi.config import COMPUTE_REGIONS
+from dfi.config import COMPUTE_REGIONS, get_active_study
 from dfi.governance import DEFAULT_REGIME_SPECS
 from dfi.prototype import (
+    PARTICIPATORY_EVALUATION_ITEMS,
     REGIME_BY_ID,
     DeliberationSession,
     StakeholderPreferences,
@@ -37,7 +39,9 @@ from dfi.prototype import (
     build_tradeoff_profile_figure,
     build_uncertainty_npv_figure,
     discover_processed_studies,
+    landscape_resource_ranges,
     load_study_bundle,
+    summarize_participatory_evaluations,
 )
 
 st.set_page_config(
@@ -78,7 +82,13 @@ def main() -> None:
 
     with st.sidebar:
         st.header("1. Study Landscape")
-        study_id = st.selectbox("Processed Study Area", studies, index=0)
+        active = get_active_study(processed_root)
+        study_id = st.selectbox(
+            "Processed Study Area",
+            studies,
+            index=studies.index(active) if active in studies else 0,
+            help="Defaults to the active study area chosen in Notebook 00 (preset or custom bbox).",
+        )
         bundle = _load_bundle_cached(str(processed_root / study_id))
         session = _get_session(study_id, bundle)
         st.caption(f"{bundle.cfg.name} · {bundle.cfg.biome} · {len(bundle.candidates):,} candidates")
@@ -109,9 +119,18 @@ def main() -> None:
         w_res = st.slider("Hydrologic & Climate Resilience", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
 
         st.header("4. Resource Limits & Pricing (Layer 4)")
-        max_budget = st.number_input("Budget Cap ($)", 100_000.0, 5_000_000.0, 1_000_000.0, 50_000.0)
-        max_area = st.slider("Land Area Cap (ha)", 50.0, 600.0, 300.0, 25.0)
-        max_labor = st.slider("Labor Cap (person-days)", 500.0, 10_000.0, 4_500.0, 250.0)
+        # Caps and slider ranges scale to THIS landscape's eligible restorable area
+        res = landscape_resource_ranges(bundle)
+        rb, ra, rl = (res["ranges"][k] for k in ("max_budget", "max_area_ha", "max_labor_days"))
+        max_budget = st.number_input(
+            "Budget Cap", rb["min"], rb["max"], res["defaults"]["max_budget"], rb["step"]
+        )
+        max_area = st.slider(
+            "Land Area Cap (ha)", ra["min"], ra["max"], res["defaults"]["max_area_ha"], ra["step"]
+        )
+        max_labor = st.slider(
+            "Labor Cap (person-days)", rl["min"], rl["max"], res["defaults"]["max_labor_days"], rl["step"]
+        )
         carbon_price = st.slider("Carbon Price ($ / tCO2e)", 25.0, 200.0, 80.0, 5.0)
 
         st.header("5. Equity, UQ & Sovereignty Guardrails")
@@ -189,12 +208,13 @@ def main() -> None:
         f"{ct['solve_sec']:.2f}s · {ct['solve_carbon_mg']:.3f} mg CO₂e",
     )
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             "🗺️ Active Scenario & Spatial Map",
             "📊 Trade-Offs, Pareto & CQR Uncertainty",
             "🤝 Side-by-Side Deliberation & Briefing",
             "⚖️ Transparency: Compute, Sovereignty & OCAP®/CARE",
+            "📝 Participatory Evaluation",
         ]
     )
 
@@ -327,6 +347,28 @@ def main() -> None:
                 width="stretch",
             )
 
+            st.markdown("#### Close the Loop: Send a Proposal Back to the Optimizer")
+            st.caption(
+                "A proposal the group chooses to carry forward becomes *new constraints* "
+                "(resource caps, upstream exclusions, risk posture, objective weights) for "
+                "Notebook 05 — not an automated decision. Re-run Notebook 05 with "
+                "`APPLY_STAKEHOLDER_FEEDBACK = True` after saving."
+            )
+            fb_names = [p.prefs.proposal_name for p in session.proposals]
+            fb_choice = st.selectbox("Proposal to carry forward", fb_names, index=len(fb_names) - 1)
+            fb_payload = session.export_feedback_constraints(fb_choice)
+            f1, f2 = st.columns(2)
+            f1.download_button(
+                "Download Feedback Constraints (.json)",
+                data=json.dumps(fb_payload, indent=2),
+                file_name=f"{bundle.cfg.id}_stakeholder_feedback.json",
+                mime="application/json",
+                width="stretch",
+            )
+            if f2.button("Save to Study Folder for Notebook 05", width="stretch"):
+                saved = session.save_feedback_constraints(fb_choice)
+                st.success(f"Saved {saved.name} to {saved.parent}")
+
     with tab4:
         st.markdown("### Layer 3 — Live Session AI & Optimization Compute Ledger")
         l_cols = st.columns(4)
@@ -338,12 +380,45 @@ def main() -> None:
             f"{session.ledger.cumulative_water_ml:.3f} mL",
             f"{session.ledger.cumulative_carbon_mg:.3f} mg CO₂e ({compute_region})",
         )
+        st.caption(
+            "Upstream model cost tag source: "
+            + (
+                "measured in the Phase 4 Sustainable AI audit"
+                if session.ledger.upstream_cost_source == "layer3_audit"
+                else "documented fallback defaults (run Notebook 04 to measure this study area)"
+            )
+        )
         if session.ledger.history:
             st.dataframe(pd.DataFrame(session.ledger.history).tail(15), hide_index=True, width="stretch")
 
         st.markdown("### Non-Reductive Territorial Context & OCAP® / CARE Readiness Audit")
         st.warning(f"**Territorial Context:** {bundle.cfg.territorial_context}")
         st.dataframe(bundle.ocap_care_df, hide_index=True, width="stretch")
+
+
+    with tab5:
+        st.markdown("### Participatory Testing: Transparency & Technocratic-Bias Evaluation")
+        st.caption(
+            "Anonymous: no names or contact details are collected. Responses are appended to "
+            "this study area's `participatory_evaluations.jsonl`. Research with human participants "
+            "requires research-ethics-board approval before use."
+        )
+        with st.form("participatory_evaluation", clear_on_submit=True):
+            role = st.text_input("Your role (self-described, e.g., resident, conservation authority)")
+            answers = {
+                item["id"]: st.slider(item["text"], 1, 5, 3, key=f"eval_{item['id']}")
+                for item in PARTICIPATORY_EVALUATION_ITEMS
+            }
+            comments = st.text_area("What was missing, confusing, or misleading?")
+            if st.form_submit_button("Submit Evaluation"):
+                session.record_participant_evaluation(
+                    answers, participant_role=role, comments=comments, proposal_name=prefs.proposal_name
+                )
+                st.success("Thank you — your evaluation was recorded.")
+        summary_df = summarize_participatory_evaluations(session.load_participant_evaluations())
+        if not summary_df.empty:
+            st.markdown("#### Aggregated Responses (higher = better for democratic deliberation)")
+            st.dataframe(summary_df, hide_index=True, width="stretch")
 
 
 if __name__ == "__main__":
