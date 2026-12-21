@@ -42,3 +42,12 @@ reads it through a single function, `dfi.footprint.extract_layer3_cost_tag()`, w
 reports whether the tag was **measured** (`source="layer3_audit"`) or falls back to
 documented defaults. This keeps the "computational cost tag" attached to predictions
 honest end-to-end.
+
+## 5. When Is Extra Compute Justified?
+
+`attach_skill_uncertainty()` joins the Phase 2/3 paired spatial-block bootstrap intervals to
+the footprint table. `extra_compute_justified` is `True` only when a model uses more energy
+than its reference **and** its $\Delta R^2$ interval lies entirely above zero. A gain whose
+interval includes zero buys no demonstrable ecological information, however much energy,
+water, or carbon it costs. This is the empirical test of the thesis question "does a 3%
+boost justify a massive increase in compute?".

@@ -2,6 +2,15 @@
 
 ## 0.2.0 — Robustness & thesis-alignment review
 
+### Scientific-rigor audit
+- **Uncertainty on model comparisons:** paired spatial-block bootstrap intervals for skill and
+  skill differences (Notebooks 02/03); Phase 4 flags whether extra compute is justified by a
+  *credible* gain (`extra_compute_justified`). Previously, rankings rested on point estimates.
+- **Moran's I inference:** permutation z-scores and pseudo p-values for predictors and residuals.
+- **Boundary edge effects:** `dist_to_aoi_boundary_m` and `aoi_edge_effect` flag units whose
+  interior-core, seed-distance, and connectivity metrics are biased by the bounding box
+  (banned as ML features).
+
 ### Final audit
 - Notebook 06 now applies Phase 5 water / planting-stock limits, so governance regimes are
   compared under exactly the scenario constraints.

@@ -26,6 +26,7 @@ sensitive areas, tree inventory) plug in through `optional_local_layers`.
 | Eliminate spatial **and** temporal leakage | Random vs. spatial vs. buffered spatial CV; data-driven block design (`ecology.recommend_spatial_cv_design`); `POST_BASELINE_COLS`; SAR epoch ≤ baseline |
 | Spectral bands, NDVI; PyTorch model vs. classical baseline | `data.load_sentinel2_composite`; `deep.EcoTabularMLP`, `deep.EcoPatchCNN` on identical splits |
 | Training time, CPU/GPU energy, inference cost, water, hardware lifecycle | `footprint.profile_callable` (sampled RSS/GPU power, optional CodeCarbon cross-check), `estimate_resource_footprint` (low/mid/high), FLOPs |
+| Does a marginal gain (e.g., +3% from a neural network) justify its compute? | Paired spatial-block bootstrap intervals (`models.compare_models_spatial_bootstrap`) → `footprint.attach_skill_uncertainty` (`extra_compute_justified`) |
 | "Ecological information gained per computational resource consumed" | `compute_pareto_efficiency_table` (EIE per Wh / gCO₂e / mL), Pareto dominance, marginal Wh per +1% R² |
 | max benefit s.t. E ≤ Eₘₐₓ, W ≤ Wₘₐₓ, C ≤ Cₘₐₓ (compute) | `footprint.select_model_under_resource_caps` |
 

@@ -178,3 +178,24 @@ def test_codecarbon_cross_check_is_optional_and_safe() -> None:
     # Installed -> non-negative measurements; not installed -> None, never an exception
     assert tel.codecarbon_energy_kwh is None or tel.codecarbon_energy_kwh >= 0.0
     assert tel.wall_sec > 0
+
+
+def test_extra_compute_is_justified_only_by_credible_gains() -> None:
+    from dfi.footprint import attach_skill_uncertainty
+
+    audit = compute_pareto_efficiency_table(_sample_leaderboard())
+    boot = pd.DataFrame(
+        [
+            {"model": "RidgeLinear", "reference": "RidgeLinear", "delta_r2": 0.0, "delta_r2_ci_low": 0.0,
+             "delta_r2_ci_high": 0.0, "p_better": 0.0, "credibly_better": False},
+            {"model": "LightGBM", "reference": "RidgeLinear", "delta_r2": 0.006, "delta_r2_ci_low": -0.004,
+             "delta_r2_ci_high": 0.015, "p_better": 0.86, "credibly_better": False},
+            {"model": "PyTorchPatchCNN", "reference": "LightGBM", "delta_r2": 0.02, "delta_r2_ci_low": 0.005,
+             "delta_r2_ci_high": 0.03, "p_better": 0.99, "credibly_better": True},
+        ]
+    )
+    out = attach_skill_uncertainty(audit, boot).set_index("model")
+    assert out.loc["LightGBM", "extra_compute_justified"] is False  # gain not distinguishable from 0
+    assert out.loc["PyTorchPatchCNN", "extra_compute_justified"] is True
+    assert out.loc["RidgeLinear", "extra_compute_justified"] is None  # it is the reference
+    assert out.loc["DecisionTree", "extra_compute_justified"] is None  # no bootstrap row

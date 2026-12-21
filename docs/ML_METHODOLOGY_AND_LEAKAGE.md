@@ -51,3 +51,29 @@ the September 2020 Holiday Farm Fire), silently inflating skill.
 Consequence for Phase 5: the "current" woody structure used for the structural-deficit
 carbon proxy refers to the SAR epoch (≤ baseline year), which is stated explicitly in the
 optimizer's assumptions.
+
+## 4. Statistical Inference on Model Comparisons
+
+Point estimates of out-of-fold skill are not evidence that one model is better. Two
+inferential safeguards make the comparisons scientifically defensible:
+
+- **Paired spatial-block bootstrap (`compare_models_spatial_bootstrap`).** Whole spatial
+  blocks are resampled with replacement (out-of-fold errors are spatially autocorrelated, so
+  resampling single units would understate uncertainty), and every model is scored on the
+  same resampled units. This yields 95% intervals for $R^2$ and for
+  $\Delta R^2 = R^2(m) - R^2(\text{reference})$. A model is `credibly_better` only when the
+  interval excludes zero. Classical models are compared against `RidgeLinear` (Notebook 02);
+  neural models against the best classical model on identical units (Notebook 03).
+- **Permutation test for Moran's I (`compute_morans_i(..., n_permutations=199)`).** Spatial
+  dependence in predictors and residuals is reported with a z-score and pseudo p-value, so
+  "residuals remain spatially structured" is a tested claim rather than a reading of a number.
+
+## 5. Study-Area Boundary Effects
+
+Rasters end at the bounding box, so forest just beyond it is invisible. Near the boundary,
+interior-core fractions are inflated, distances to seed sources are overstated, and
+connectivity ignores patches outside the area. Every planning unit therefore carries
+`dist_to_aoi_boundary_m` and an `aoi_edge_effect` flag (centroid closer to the boundary than
+the interior-edge buffer plus half a cell). Interpret flagged units with care, or pad the
+bounding box beyond the decision area. Both columns are banned as ML features because they
+encode position relative to an arbitrary box.

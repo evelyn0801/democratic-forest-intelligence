@@ -548,6 +548,31 @@ def _as_float(value: Any, default: float) -> float:
     return out if math.isfinite(out) else float(default)
 
 
+def attach_skill_uncertainty(audit_df: pd.DataFrame, bootstrap_df: pd.DataFrame) -> pd.DataFrame:
+    """Join spatial-block bootstrap skill intervals onto the footprint audit table.
+
+    Adds ``delta_r2_ci_low/high`` (vs. each model's bootstrap reference),
+    ``credibly_better`` and ``reference_model``, plus
+    ``extra_compute_justified``: ``True`` only when a model costs more energy
+    than its reference *and* its skill gain is credibly above zero. When the
+    interval includes zero, the extra energy, water and carbon buy no
+    demonstrable ecological information, which is the evidence the
+    Sustainable Forest AI study needs before recommending a heavier model.
+    """
+    if bootstrap_df is None or bootstrap_df.empty:
+        return audit_df.copy()
+    cols = ["model", "reference", "delta_r2", "delta_r2_ci_low", "delta_r2_ci_high", "p_better", "credibly_better"]
+    boot = bootstrap_df[[c for c in cols if c in bootstrap_df.columns]].drop_duplicates("model", keep="last")
+    boot = boot.rename(columns={"reference": "reference_model", "delta_r2": "delta_r2_vs_reference"})
+    out = audit_df.merge(boot, on="model", how="left")
+    energy = out.set_index("model")["energy_wh_mid"]
+    ref_energy = out["reference_model"].map(energy)
+    justified = (out["energy_wh_mid"] > ref_energy) & out["credibly_better"].fillna(False).astype(bool)
+    not_applicable = out["reference_model"].isna() | (out["model"] == out["reference_model"])
+    out["extra_compute_justified"] = justified.astype(object).where(~not_applicable, None)
+    return out
+
+
 def compare_compute_regions(
     model_metrics_df: pd.DataFrame,
     regions: tuple[str, ...] = ("CA-QC", "CA-ON", "BR", "US-NW", "EU-AVG", "CLOUD-US-EAST", "GLOBAL-AVG"),
