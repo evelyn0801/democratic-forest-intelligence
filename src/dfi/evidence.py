@@ -170,7 +170,14 @@ def scenario_findings(scenarios_df: pd.DataFrame, jaccard_df: pd.DataFrame) -> l
     out: list[str] = []
     if scenarios_df is None or scenarios_df.empty:
         return out
-    anchors = [s for s in ("scenario_a_carbon", "scenario_b_biodiversity", "scenario_c_connectivity", "scenario_d_resilience") if s in jaccard_df.index]
+    empty: set[str] = set()
+    if "n_units" in scenarios_df:
+        empty = set(scenarios_df.loc[pd.to_numeric(scenarios_df["n_units"], errors="coerce").fillna(0) <= 0, "scenario_id"])
+    anchors = [
+        s
+        for s in ("scenario_a_carbon", "scenario_b_biodiversity", "scenario_c_connectivity", "scenario_d_resilience")
+        if s in jaccard_df.index and s not in empty
+    ]
     if len(anchors) >= 2:
         sub = jaccard_df.loc[anchors, anchors].to_numpy(dtype=float)
         off = sub[~np.eye(len(anchors), dtype=bool)]
@@ -219,6 +226,10 @@ def governance_findings(
     out: list[str] = []
     if comparison_df is None or comparison_df.empty:
         return out
+    idle_ids: set[str] = set()
+    if {"n_units_selected", "regime_id"} <= set(comparison_df.columns):
+        sel = pd.to_numeric(comparison_df["n_units_selected"], errors="coerce").fillna(0)
+        idle_ids = set(comparison_df.loc[sel <= 0, "regime_id"].astype(str))
     df = comparison_df.set_index("short_label")
     if "n_units_selected" in df:
         idle = df[pd.to_numeric(df["n_units_selected"], errors="coerce").fillna(0) <= 0]
@@ -255,7 +266,8 @@ def governance_findings(
                 + f"; connectivity ranges {conn.min():.1f}–{conn.max():.1f}% of maximum across tested prices."
             )
     if jaccard_df is not None and not jaccard_df.empty:
-        m = jaccard_df.to_numpy(dtype=float)
+        keep = [k for k in jaccard_df.index if str(k) not in idle_ids]
+        m = jaccard_df.loc[keep, keep].to_numpy(dtype=float)
         off = m[~np.eye(len(m), dtype=bool)]
         if len(off):
             out.append(

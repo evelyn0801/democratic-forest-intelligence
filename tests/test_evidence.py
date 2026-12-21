@@ -180,3 +180,27 @@ def test_scenario_findings_flag_non_optimal_solves() -> None:
     )
     text = " ".join(scenario_findings(scen, pd.DataFrame()))
     assert "Not proven optimal" in text and "time_limit_feasible" in text
+
+
+def test_overlap_statements_ignore_empty_footprints() -> None:
+    comp = pd.DataFrame(
+        {
+            "regime_id": ["market", "commons", "public"],
+            "short_label": ["Market", "Commons", "Public Infra"],
+            "n_units_selected": [0, 10, 12],
+            "carbon_pct_of_max": [0.0, 60.0, 70.0],
+        }
+    )
+    jac = pd.DataFrame(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.4], [0.0, 0.4, 1.0]],
+        index=["market", "commons", "public"],
+        columns=["market", "commons", "public"],
+    )
+    text = " ".join(governance_findings(comp, None, jac))
+    assert "share 40–40% of units" in text
+
+    keys = ["scenario_a_carbon", "scenario_b_biodiversity", "scenario_c_connectivity"]
+    sjac = pd.DataFrame([[1.0, 0.0, 0.0], [0.0, 1.0, 0.3], [0.0, 0.3, 1.0]], index=keys, columns=keys)
+    scen = pd.DataFrame({"scenario_id": keys, "n_units": [0, 5, 6], "status": ["optimal"] * 3})
+    stext = " ".join(scenario_findings(scen, sjac))
+    assert "between 30% and 30%" in stext
