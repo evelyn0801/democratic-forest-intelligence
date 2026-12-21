@@ -291,3 +291,15 @@ def test_open_habitat_config_normalization_and_validation() -> None:
         StudyAreaConfig.from_bbox(
             study_id="t", name="t", bbox=(-76.0, 45.3, -75.9, 45.4), open_habitat_min_frac=0.0
         )
+
+
+def test_open_habitat_threshold_set_after_construction_is_still_checked() -> None:
+    import pytest
+
+    cfg = load_preset("ottawa_gatineau_corridor")
+    gdf = _synthetic_square_landscape(rows=1, cols=2)
+    gdf["shrub_frac"] = 0.80
+    gdf["mean_dist_to_forest_m"] = 60.0
+    cfg.open_habitat_min_frac = 0.0  # as a notebook cell could do, bypassing __post_init__
+    with pytest.raises(ValueError):
+        classify_restoration_pathways(gdf, cfg)
