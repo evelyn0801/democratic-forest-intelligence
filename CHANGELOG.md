@@ -13,6 +13,8 @@
 - Findings exclude governance regimes that restore no land (their zero cost and zero Gini
   would otherwise read as "cheapest" and "most equitable") and flag scenarios whose solver
   stopped before proving optimality.
+- Map-overlap (Jaccard) statements also leave out empty regime or scenario footprints, which
+  would otherwise pull the reported minimum overlap to 0%.
 
 ### Scientific-rigor audit
 - **Uncertainty on model comparisons:** paired spatial-block bootstrap intervals for skill and
