@@ -224,6 +224,15 @@ class StudyAreaConfig:
 
         if self.growing_season_months is None:
             self.growing_season_months = (6, 8) if self.hemisphere == "north" else (1, 3)
+            if abs(self.centroid_lat) < 23.5:
+                warnings.warn(
+                    f"Study area {self.id!r} lies in the tropics (lat {self.centroid_lat:.1f}); "
+                    f"the default growing season {self.growing_season_months} may fall in a "
+                    "cloudy wet season. Set growing_season_months explicitly (e.g., the local "
+                    "dry season) for cleaner Sentinel-2 composites.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         else:
             m0, m1 = int(self.growing_season_months[0]), int(self.growing_season_months[1])
             if not (1 <= m0 <= 12 and 1 <= m1 <= 12):
@@ -412,3 +421,83 @@ def load_preset(
     params["id"] = preset_id
     params.update(overrides)
     return StudyAreaConfig(**params)
+
+
+# ---------------------------------------------------------------------------
+# Active study area: one choice in Notebook 00 drives every downstream notebook
+# ---------------------------------------------------------------------------
+
+ACTIVE_STUDY_FILENAME = "ACTIVE_STUDY"
+
+
+def set_active_study(processed_dir: str | Path, study_id: str) -> Path:
+    """Record ``study_id`` as the active study area under ``processed_dir``.
+
+    Notebook 00 calls this after caching a study area, so Notebooks 01-07 and
+    ``app.py`` follow the user's choice (preset *or* custom bounding box)
+    without editing a study ID in every notebook.
+    """
+    root = Path(processed_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / ACTIVE_STUDY_FILENAME
+    marker.write_text(str(study_id).strip() + "\n", encoding="utf-8")
+    return marker
+
+
+def get_active_study(processed_dir: str | Path) -> str | None:
+    """Return the active study ID recorded by :func:`set_active_study`, if any."""
+    marker = Path(processed_dir) / ACTIVE_STUDY_FILENAME
+    if not marker.exists():
+        return None
+    value = marker.read_text(encoding="utf-8").strip()
+    return value or None
+
+
+def resolve_study(
+    processed_dir: str | Path,
+    study_id: str | None = None,
+    require_cache: bool = True,
+) -> tuple[str, StudyAreaConfig, Path]:
+    """Resolve which study area a downstream notebook should use.
+
+    Resolution order:
+    1. an explicit ``study_id`` (any preset *or* custom ID);
+    2. the active study recorded by Notebook 00 (:func:`set_active_study`);
+    3. the only processed study area, if exactly one exists.
+
+    The configuration is read from ``<processed_dir>/<study_id>/study_area_config.yaml``
+    (so Phase 0 overrides such as custom years, bounding boxes, or sovereignty
+    masks are honored). Without a cache, a built-in preset of the same ID is
+    used when ``require_cache=False``.
+
+    Returns ``(study_id, cfg, study_dir)``.
+    """
+    root = Path(processed_dir)
+    chosen = (study_id or "").strip() or get_active_study(root)
+    if not chosen:
+        processed = sorted(
+            d.name for d in root.glob("*") if (d / "study_area_config.yaml").exists()
+        ) if root.exists() else []
+        if len(processed) == 1:
+            chosen = processed[0]
+        else:
+            raise ValueError(
+                "No study area selected. Run Notebook 00 (which records the active study "
+                f"area) or pass a study ID explicitly. Processed study areas: {processed}"
+            )
+
+    study_dir = root / chosen
+    cfg_path = study_dir / "study_area_config.yaml"
+    if cfg_path.exists():
+        return chosen, StudyAreaConfig.from_yaml(cfg_path), study_dir
+    if require_cache:
+        raise FileNotFoundError(
+            f"No cached configuration for study area {chosen!r} at {cfg_path}. "
+            "Run Notebook 00 for this study area first."
+        )
+    if chosen in list_presets():
+        return chosen, load_preset(chosen), study_dir
+    raise FileNotFoundError(
+        f"{chosen!r} is neither a processed study area nor a built-in preset. "
+        "Run Notebook 00 with a custom bounding box first."
+    )

@@ -26,7 +26,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from dfi.config import COMPUTE_REGIONS
+from dfi.config import COMPUTE_REGIONS, get_active_study
 from dfi.governance import DEFAULT_REGIME_SPECS
 from dfi.prototype import (
     REGIME_BY_ID,
@@ -38,6 +38,7 @@ from dfi.prototype import (
     build_tradeoff_profile_figure,
     build_uncertainty_npv_figure,
     discover_processed_studies,
+    landscape_resource_ranges,
     load_study_bundle,
 )
 
@@ -79,7 +80,13 @@ def main() -> None:
 
     with st.sidebar:
         st.header("1. Study Landscape")
-        study_id = st.selectbox("Processed Study Area", studies, index=0)
+        active = get_active_study(processed_root)
+        study_id = st.selectbox(
+            "Processed Study Area",
+            studies,
+            index=studies.index(active) if active in studies else 0,
+            help="Defaults to the active study area chosen in Notebook 00 (preset or custom bbox).",
+        )
         bundle = _load_bundle_cached(str(processed_root / study_id))
         session = _get_session(study_id, bundle)
         st.caption(f"{bundle.cfg.name} · {bundle.cfg.biome} · {len(bundle.candidates):,} candidates")
@@ -110,9 +117,18 @@ def main() -> None:
         w_res = st.slider("Hydrologic & Climate Resilience", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
 
         st.header("4. Resource Limits & Pricing (Layer 4)")
-        max_budget = st.number_input("Budget Cap ($)", 100_000.0, 5_000_000.0, 1_000_000.0, 50_000.0)
-        max_area = st.slider("Land Area Cap (ha)", 50.0, 600.0, 300.0, 25.0)
-        max_labor = st.slider("Labor Cap (person-days)", 500.0, 10_000.0, 4_500.0, 250.0)
+        # Caps and slider ranges scale to THIS landscape's eligible restorable area
+        res = landscape_resource_ranges(bundle)
+        rb, ra, rl = (res["ranges"][k] for k in ("max_budget", "max_area_ha", "max_labor_days"))
+        max_budget = st.number_input(
+            "Budget Cap", rb["min"], rb["max"], res["defaults"]["max_budget"], rb["step"]
+        )
+        max_area = st.slider(
+            "Land Area Cap (ha)", ra["min"], ra["max"], res["defaults"]["max_area_ha"], ra["step"]
+        )
+        max_labor = st.slider(
+            "Labor Cap (person-days)", rl["min"], rl["max"], res["defaults"]["max_labor_days"], rl["step"]
+        )
         carbon_price = st.slider("Carbon Price ($ / tCO2e)", 25.0, 200.0, 80.0, 5.0)
 
         st.header("5. Equity, UQ & Sovereignty Guardrails")

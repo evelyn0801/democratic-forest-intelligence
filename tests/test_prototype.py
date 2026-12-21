@@ -320,3 +320,15 @@ def test_streamlit_app_syntax_is_valid() -> None:
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     assert app_path.exists()
     ast.parse(app_path.read_text(encoding="utf-8"))
+
+
+def test_interface_resource_ranges_scale_to_landscape(tmp_path: Path) -> None:
+    from dfi.prototype import landscape_resource_ranges
+
+    bundle = load_study_bundle(_build_temp_study_dir(tmp_path))
+    res = landscape_resource_ranges(bundle)
+    total_ha = float(bundle.candidates["restorable_area_ha"].sum())
+    assert res["ranges"]["max_area_ha"]["max"] >= total_ha * 0.99
+    for key, val in res["defaults"].items():
+        rng = res["ranges"][key]
+        assert rng["min"] <= val <= rng["max"]

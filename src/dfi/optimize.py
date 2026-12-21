@@ -69,6 +69,30 @@ DEFAULT_PATHWAY_ECONOMICS: dict[str, dict[str, float]] = {
 }
 
 
+# Plausible range for regional mature-forest aboveground biomass priors (Mg dry matter / ha)
+MATURE_AGB_BOUNDS_MG_PER_HA: tuple[float, float] = (30.0, 450.0)
+
+
+def calibrate_mature_forest_agb(
+    audit_doc: dict[str, Any] | None,
+    default_mg_per_ha: float = 110.0,
+) -> tuple[float, str]:
+    """Derive a mature-forest biomass prior for *any* study area from the Phase 0 audit.
+
+    The ~4.6 km Chloris mean is a landscape blend of forest and non-forest, so it
+    is scaled by the forest share (and a 1.4 maturity factor) and bounded to
+    :data:`MATURE_AGB_BOUNDS_MG_PER_HA`. Returns ``(agb_mg_per_ha, basis)``.
+    """
+    audit = (audit_doc or {}).get("audit", {}) if isinstance(audit_doc, dict) else {}
+    chloris = (audit.get("chloris_biomass_prior") or {}).get("regional_mean_agb_mg_per_ha")
+    forest_pct = (audit.get("worldcover") or {}).get("existing_forest_pct")
+    if chloris and forest_pct and float(forest_pct) > 5.0:
+        lo, hi = MATURE_AGB_BOUNDS_MG_PER_HA
+        val = float(np.clip(float(chloris) / (float(forest_pct) / 100.0) * 1.4, lo, hi))
+        return val, "chloris_prior_scaled_by_forest_share"
+    return float(default_mg_per_ha), "default_temperate_prior (no Chloris/forest audit available)"
+
+
 @dataclass(frozen=True)
 class ResourceConstraints:
     """Explicit finite resource limits governing restoration optimization."""
@@ -78,6 +102,52 @@ class ResourceConstraints:
     max_labor_days: float = 4_500.0
     min_units: int = 1
     max_units: int | None = None
+
+    @classmethod
+    def scaled_to_landscape(
+        cls,
+        cands: pd.DataFrame,
+        area_share: float = 0.25,
+        min_units: int = 1,
+    ) -> ResourceConstraints:
+        """Scale default caps to *this* landscape's eligible restoration area.
+
+        Fixed caps (e.g., 300 ha) are meaningless across study areas: in a small
+        custom bounding box they never bind (no trade-offs appear), and in a
+        large one they select a handful of units. Here the land cap is
+        ``area_share`` of the total eligible restorable area, and budget and
+        labor caps are set to what that much land costs at the landscape's
+        area-weighted mean pathway cost and labor intensity, so all three
+        constraints are comparably tight and trade-offs remain visible.
+        """
+        if not 0.0 < float(area_share) <= 1.0:
+            raise ValueError("area_share must be in (0, 1].")
+        area = pd.to_numeric(cands["restorable_area_ha"], errors="coerce").fillna(0.0)
+        total_ha = float(area.sum())
+        if total_ha <= 0:
+            raise ValueError("Candidate table has no restorable area.")
+        cap_ha = float(area_share) * total_ha
+        if {"unit_cost", "unit_labor_days"}.issubset(cands.columns):
+            cost_per_ha = float(cands["unit_cost"].sum()) / total_ha
+            labor_per_ha = float(cands["unit_labor_days"].sum()) / total_ha
+        else:
+            econ = list(DEFAULT_PATHWAY_ECONOMICS.values())
+            cost_per_ha = float(np.mean([e["cost_per_ha"] for e in econ]))
+            labor_per_ha = float(np.mean([e["labor_days_per_ha"] for e in econ]))
+
+        def _nice(x: float) -> float:
+            # Round to 2 significant figures for human-readable caps
+            if x <= 0:
+                return 0.0
+            mag = 10 ** (int(np.floor(np.log10(x))) - 1)
+            return float(np.ceil(x / mag) * mag)
+
+        return cls(
+            max_budget=_nice(cap_ha * cost_per_ha),
+            max_area_ha=_nice(cap_ha),
+            max_labor_days=_nice(cap_ha * labor_per_ha),
+            min_units=min_units,
+        )
 
 
 @dataclass
@@ -156,7 +226,13 @@ def build_candidate_optimization_table(
 
     # 1. B_carbon (tonnes CO2e over 30 years) with CQR Low/Mid/High uncertainty bounds
     # Convert dry biomass (Mg/ha) -> tCO2e/ha via 0.47 (C frac) * (44/12) = 1.7233
-    biome_tco2e_per_ha = float(np.clip(regional_forest_agb_mg_per_ha, 45.0, 240.0)) * 0.47 * (44.0 / 12.0)
+    # Bounds span boreal/temperate (~40-150 Mg/ha) through dense tropical moist forest
+    # (~300-450 Mg/ha) so tropical study areas are not silently capped at temperate values.
+    biome_tco2e_per_ha = (
+        float(np.clip(regional_forest_agb_mg_per_ha, MATURE_AGB_BOUNDS_MG_PER_HA[0], MATURE_AGB_BOUNDS_MG_PER_HA[1]))
+        * 0.47
+        * (44.0 / 12.0)
+    )
 
     if {"site_potential_hv_db", "site_potential_ci_low_db", "site_potential_ci_high_db", "sar_hv_mean_db"}.issubset(
         cands.columns

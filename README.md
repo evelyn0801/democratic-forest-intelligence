@@ -36,6 +36,20 @@ Every notebook and module is driven by a single portable configuration (`StudyAr
 
 Users can also target **any forest on Earth** by supplying any `[west, south, east, north]` WGS84 bounding box (or GeoJSON) plus optional local GIS overlays.
 
+### One Choice, Whole Pipeline
+
+Choose the study area **once** in Notebook 00 (a preset or any custom bounding box). It is recorded as the *active study area* (`data/processed/ACTIVE_STUDY`), and Notebooks 01–07 and `app.py` follow it automatically — leave their `STUDY_ID` blank, or type any processed ID to switch. Settings that depend on the landscape are derived from that landscape's own data instead of being fixed to one region:
+
+| Setting | How it adapts to the chosen area |
+| :--- | :--- |
+| Spatial CV block size, buffer & fold count | Estimated from the predictors' Moran's I correlogram (autocorrelation range), capped so every fold gets several blocks (`recommend_spatial_cv_design`) |
+| Restoration budget, land & labor caps | A share of the area's eligible restorable hectares, costed at its own pathway mix (`ResourceConstraints.scaled_to_landscape`); interface sliders span 2–100% of it |
+| Mature-forest biomass prior | Calibrated from the area's Chloris prior and forest share, bounded for boreal through tropical forests (`calibrate_mature_forest_agb`) |
+| SAR epoch | Latest ALOS-2 mosaic not after the area's baseline year |
+| Compute grid (Notebook 04) | The area's configured `compute_region` unless overridden |
+
+Every automatic value can still be overridden in the notebook forms (set a non-zero value). Tropical custom areas get a warning to set an explicit dry-season `growing_season_months`.
+
 Presets ship inside the package (`src/dfi/presets/study_areas.yaml`), so `pip install git+https://github.com/evelyn0801/democratic-forest-intelligence` works in Colab without a repository checkout. Institutions can point the `DFI_PRESETS_PATH` environment variable at their own presets file.
 
 ## The 6-Layer Architecture & Notebook Roadmap

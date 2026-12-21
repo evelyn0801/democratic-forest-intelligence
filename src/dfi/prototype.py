@@ -280,6 +280,45 @@ def load_study_bundle(study_dir: str | Path) -> StudyDataBundle:
     )
 
 
+def landscape_resource_ranges(
+    bundle: StudyDataBundle,
+    default_area_share: float = 0.25,
+) -> dict[str, dict[str, float]]:
+    """Landscape-scaled default caps and slider ranges for any study area.
+
+    Defaults reuse the caps Phase 5 saved for this study area when available,
+    otherwise :meth:`ResourceConstraints.scaled_to_landscape`. Slider ranges
+    run from ~2% to 100% of the eligible restorable area (and the matching
+    budget/labor), so the interface is meaningful whether the landscape has
+    80 ha or 80,000 ha of restoration candidates.
+
+    Returns ``{"defaults": {...}, "ranges": {key: {"min", "max", "step"}}}``
+    with keys ``max_budget``, ``max_area_ha``, ``max_labor_days``.
+    """
+    cands = bundle.candidates
+    full = ResourceConstraints.scaled_to_landscape(cands, area_share=1.0)
+    auto = ResourceConstraints.scaled_to_landscape(cands, area_share=default_area_share)
+    saved: dict[str, Any] = {}
+    opt_summary = bundle.study_dir / "restoration_optimizer_summary.json"
+    if opt_summary.exists():
+        try:
+            saved = json.loads(opt_summary.read_text(encoding="utf-8")).get("constraints", {}) or {}
+        except (json.JSONDecodeError, OSError):
+            saved = {}
+
+    out_defaults: dict[str, float] = {}
+    out_ranges: dict[str, dict[str, float]] = {}
+    for key in ("max_budget", "max_area_ha", "max_labor_days"):
+        upper = float(getattr(full, key))
+        default = float(saved.get(key, getattr(auto, key)))
+        step = float(10 ** max(0, int(np.floor(np.log10(max(upper, 1.0)))) - 2))
+        lo = max(step, round(0.02 * upper / step) * step)
+        hi = max(upper, default)
+        out_defaults[key] = float(np.clip(default, lo, hi))
+        out_ranges[key] = {"min": lo, "max": hi, "step": step}
+    return {"defaults": out_defaults, "ranges": out_ranges}
+
+
 def create_session_ledger(bundle: StudyDataBundle) -> SessionComputeLedger:
     """Initialize a Layer 3 SessionComputeLedger anchored to Phase 4 audit metrics."""
     tag = extract_layer3_cost_tag(bundle.layer3_summary)

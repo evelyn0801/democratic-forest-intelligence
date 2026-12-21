@@ -504,10 +504,10 @@ def project_monitoring_scale(
     """
     if scales_ha is None:
         scales_ha = {
-            "Local Corridor (~30k ha)": study_area_ha,
+            f"This Study Area (~{study_area_ha:,.0f} ha)": study_area_ha,
             "Regional Watershed (~500k ha)": 500_000.0,
-            "Ontario Managed Forests (~45M ha)": 45_000_000.0,
-            "Canada Boreal + Temperate (~350M ha)": 350_000_000.0,
+            "Provincial / State Forest Estate (~45M ha)": 45_000_000.0,
+            "National Forest Estate (~350M ha)": 350_000_000.0,
         }
 
     records: list[dict[str, Any]] = []

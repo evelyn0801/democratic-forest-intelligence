@@ -292,3 +292,44 @@ def test_overpass_multipolygon_relation_assembly() -> None:
 
     gdf = _overpass_relations_to_gdf([relation], lambda t: t.get("boundary") == "protected_area")
     assert len(gdf) == 1 and int(gdf["osm_id"].iloc[0]) == 42
+
+
+def test_active_study_drives_downstream_resolution(tmp_path) -> None:
+    from dfi.config import get_active_study, resolve_study, set_active_study
+
+    root = tmp_path / "processed"
+    with pytest.raises(ValueError):
+        resolve_study(root)  # nothing chosen, nothing processed
+
+    custom = StudyAreaConfig.from_bbox(
+        "alpine_custom", "Custom Alpine Forest", (10.0, 47.0, 10.2, 47.15),
+        compute_region="EU-AVG", baseline_year=2019,
+    )
+    custom.to_yaml(root / "alpine_custom" / "study_area_config.yaml")
+    load_preset("waterloo_grand_river").to_yaml(root / "waterloo_grand_river" / "study_area_config.yaml")
+
+    set_active_study(root, "alpine_custom")
+    assert get_active_study(root) == "alpine_custom"
+    sid, cfg, sdir = resolve_study(root)
+    assert sid == "alpine_custom" and cfg == custom and sdir == root / "alpine_custom"
+
+    # Explicit IDs override the active study; presets resolve without a cache when allowed
+    assert resolve_study(root, "waterloo_grand_river")[1].id == "waterloo_grand_river"
+    assert resolve_study(root, "cascadia_mckenzie_fire", require_cache=False)[1].hemisphere == "north"
+    with pytest.raises(FileNotFoundError):
+        resolve_study(root, "cascadia_mckenzie_fire")
+    with pytest.raises(FileNotFoundError):
+        resolve_study(root, "not_a_study", require_cache=False)
+
+
+def test_tropical_custom_area_warns_about_default_season() -> None:
+    with pytest.warns(UserWarning, match="tropics"):
+        StudyAreaConfig.from_bbox("amazon", "Amazon", (-60.1, -3.2, -59.9, -3.0))
+    # Explicit dry-season months: no warning
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        StudyAreaConfig.from_bbox(
+            "amazon_dry", "Amazon", (-60.1, -3.2, -59.9, -3.0), growing_season_months=(7, 9)
+        )

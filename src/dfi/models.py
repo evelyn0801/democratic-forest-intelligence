@@ -21,6 +21,7 @@ with strict anti-leakage feature whitelists:
 
 from __future__ import annotations
 
+import json
 import os
 import time
 import warnings
@@ -303,6 +304,33 @@ def infer_sar_temporal_alignment(audit_doc: dict[str, Any] | None) -> str | None
     if sar_year is None or baseline is None:
         return None
     return "post_baseline" if int(sar_year) > int(baseline) else "pre_or_at_baseline"
+
+
+def resolve_spatial_buffer_m(
+    study_dir: str | Path,
+    requested_m: float | None = 0.0,
+    default_m: float = 500.0,
+) -> float:
+    """Return the spatial-CV buffer for a study area.
+
+    A positive ``requested_m`` wins. Otherwise the landscape-adaptive buffer
+    recommended in Phase 1 (``ecology_baseline_summary.json`` -> ``spatial_cv``)
+    is used, so classical (Notebook 02) and deep (Notebook 03) models are
+    evaluated on identical, area-appropriate splits; ``default_m`` is the last
+    resort for older caches.
+    """
+    if requested_m is not None and float(requested_m) > 0:
+        return float(requested_m)
+    summary_path = Path(study_dir) / "ecology_baseline_summary.json"
+    if summary_path.exists():
+        try:
+            design = json.loads(summary_path.read_text(encoding="utf-8")).get("spatial_cv", {})
+            buffer_m = float(design.get("buffer_m") or 0.0)
+            if buffer_m > 0:
+                return buffer_m
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            pass
+    return float(default_m)
 
 
 def task_target(df: pd.DataFrame, spec: EcologicalTaskSpec) -> np.ndarray:

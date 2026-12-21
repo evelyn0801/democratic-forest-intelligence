@@ -161,3 +161,28 @@ def test_stakeholder_feedback_becomes_constraints() -> None:
 
     with pytest.raises(ValueError):
         apply_stakeholder_feedback(cands, {"schema": "unknown"})
+
+
+def test_resource_caps_scale_with_any_landscape() -> None:
+    import pandas as pd
+
+    from dfi.optimize import ResourceConstraints, calibrate_mature_forest_agb
+
+    small = pd.DataFrame({"restorable_area_ha": [2.0] * 40, "unit_cost": [8000.0] * 40, "unit_labor_days": [28.0] * 40})
+    large = pd.DataFrame({"restorable_area_ha": [5.0] * 4000, "unit_cost": [20000.0] * 4000, "unit_labor_days": [70.0] * 4000})
+    c_small = ResourceConstraints.scaled_to_landscape(small, area_share=0.25)
+    c_large = ResourceConstraints.scaled_to_landscape(large, area_share=0.25)
+    assert c_small.max_area_ha == 20.0 and c_large.max_area_ha == 5000.0
+    assert c_small.max_budget == 80_000.0 and c_large.max_labor_days == 70_000.0
+
+    # Caps bind on a real candidate table, so trade-offs between scenarios stay visible
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=40))
+    caps = ResourceConstraints.scaled_to_landscape(cands, area_share=0.3)
+    sols, _, _ = run_scenarios_a_through_e(cands, caps)
+    assert all(0 < s.n_units_selected < len(cands) for s in sols.values())
+
+    tropical = {"audit": {"chloris_biomass_prior": {"regional_mean_agb_mg_per_ha": 190.0},
+                          "worldcover": {"existing_forest_pct": 80.0}}}
+    agb, basis = calibrate_mature_forest_agb(tropical)
+    assert agb > 300.0 and basis.startswith("chloris")  # no longer capped at temperate 220
+    assert calibrate_mature_forest_agb(None)[0] == 110.0

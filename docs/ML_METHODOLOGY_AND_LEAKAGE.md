@@ -17,8 +17,9 @@ All predictive models target **independent, physically observable quantities** r
 - **In-Fold Preprocessing:** Median imputation and feature standardization live strictly inside scikit-learn `Pipeline` objects fitted inside each training fold.
 - **Three-Way Cross-Validation Comparison:** Every model in the classical progression (`DummyBaseline → RidgeLinear → DecisionTree → RandomForest → LightGBM`) is evaluated under:
   1. `random_kfold` (exposes spatial leakage inflation),
-  2. `spatial_block` (holds out 3 km geographic blocks), and
-  3. `buffered_spatial_block` (holds out 3 km geographic blocks and drops training units within 500 m of held-out fold boundaries).
+  2. `spatial_block` (holds out geographic blocks), and
+  3. `buffered_spatial_block` (holds out geographic blocks and drops training units within a buffer of held-out fold boundaries).
+- **Landscape-Adaptive Block Design:** Block size defaults to the study area's own spatial autocorrelation range (first distance band where Moran's I < 0.1 across key predictors; Roberts et al. 2017), capped so each fold receives at least three blocks; the buffer is half the block size (≥ 2 planning units) and the fold count drops automatically for very small areas. The design is saved in `ecology_baseline_summary.json` and reused by Notebooks 02–03. If the cap binds, the landscape is smaller than its autocorrelation range and spatial-CV skill should be read as optimistic.
 - **Temporal Anti-Leakage Contract:** Tasks flagged `pre_disturbance_only` may never use post-baseline columns (`*_recent`, `dnbr_*`, `dnd*`, `disturbed_pixel_frac`); `get_task_spec()` raises if a specification violates this (`POST_BASELINE_COLS`).
 - **Residual Spatial Autocorrelation:** Global Moran's $I$ is recomputed on out-of-fold spatial residuals to detect unmodeled geographic drivers (e.g., soil depth, stand age, land-use history).
 

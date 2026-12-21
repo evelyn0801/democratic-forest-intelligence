@@ -24,6 +24,19 @@
 - **Telemetry:** `profile_callable` samples true peak RSS and time-averaged GPU power.
 - Deep-learning inference FLOPs include the deterministic pass alongside MC Dropout.
 
+### Study-area flexibility (any preset or custom bounding box)
+- Active study area: Notebook 00 records the chosen area; Notebooks 01–07 and `app.py`
+  resolve it automatically (`resolve_study`), reading the cached Phase 0 configuration.
+  Notebook 06 previously reloaded the *preset* (ignoring custom areas and Phase 0 overrides).
+- Data-driven spatial CV design (block size, buffer, fold count) from each landscape's
+  autocorrelation range; Notebooks 02/03 reuse the recommended buffer.
+- Resource caps and interface sliders scale to each landscape's eligible area and cost mix
+  (previously fixed at $1M / 300 ha / 4,500 days); Notebook 07 exposes the labor cap.
+- Mature-forest biomass prior bounds widened to 30–450 Mg/ha (tropical forests were capped
+  at temperate values); Notebook 04 defaults to the study area's compute grid.
+- Region-neutral labels (monitoring-scale projections, notebook text); tropical
+  growing-season warning.
+
 ### Added
 - `disturbance_occurrence` classification task and the Logistic → Tree → Forest → Boosting
   classifier progression with spatial-leakage benchmark (ROC-AUC, PR-AUC, Brier, log loss).
