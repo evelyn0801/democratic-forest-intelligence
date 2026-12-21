@@ -156,3 +156,27 @@ def test_ecology_findings_summarize_interior_policy_guilds_and_autocorrelation()
     assert "between 120.0 and 310.5 ha" in text
     assert "amphibian_300m vs. mammal_3000m" in text
     assert "p < 0.05): forest_frac (" in text and "spatial block CV is required" in text
+
+
+def test_governance_findings_exclude_regimes_that_restore_nothing() -> None:
+    comp = pd.DataFrame(
+        {
+            "short_label": ["Market", "Commons"],
+            "n_units_selected": [0, 12],
+            "spatial_gini_share": [0.0, 0.3],
+            "public_cost": [0.0, 50.0],
+            "carbon_pct_of_max": [0.0, 60.0],
+        }
+    )
+    text = " ".join(governance_findings(comp))
+    assert "Restores no land under these assumptions: Market" in text
+    assert "lowest Gini): Commons" in text and "Lowest public cost: Commons" in text
+
+
+def test_scenario_findings_flag_non_optimal_solves() -> None:
+    scen = pd.DataFrame(
+        [{"scenario_id": "scenario_e_balanced", "status": "time_limit_feasible", "carbon_pct_of_max": 70.0,
+          "biodiversity_pct_of_max": 70.0, "connectivity_pct_of_max": 70.0, "resilience_pct_of_max": 70.0}]
+    )
+    text = " ".join(scenario_findings(scen, pd.DataFrame()))
+    assert "Not proven optimal" in text and "time_limit_feasible" in text

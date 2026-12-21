@@ -10,6 +10,9 @@
   — and Notebook 07's research-ladder synthesis — from the user's own study area's saved
   outputs, including bootstrap intervals and permutation p-values, saying so when evidence is
   inconclusive.
+- Findings exclude governance regimes that restore no land (their zero cost and zero Gini
+  would otherwise read as "cheapest" and "most equitable") and flag scenarios whose solver
+  stopped before proving optimality.
 
 ### Scientific-rigor audit
 - **Uncertainty on model comparisons:** paired spatial-block bootstrap intervals for skill and
