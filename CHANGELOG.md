@@ -15,6 +15,9 @@
   stopped before proving optimality.
 - Map-overlap (Jaccard) statements also leave out empty regime or scenario footprints, which
   would otherwise pull the reported minimum overlap to 0%.
+- Findings are null-safe: undefined results saved as JSON `null` (e.g. residual Moran's I on
+  tiny landscapes) are reported as "could not be tested" instead of crashing the Notebook 07
+  synthesis; Market viability is reported even when no regime restores land.
 
 ### Scientific-rigor audit
 - **Uncertainty on model comparisons:** paired spatial-block bootstrap intervals for skill and

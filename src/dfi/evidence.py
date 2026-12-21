@@ -20,20 +20,25 @@ import numpy as np
 import pandas as pd
 
 
-def _fmt(x: Any, nd: int = 3) -> str:
+def _num(x: Any) -> float:
+    """Float or NaN: saved results store NaN as JSON ``null``, so never assume a number."""
     try:
-        v = float(x)
+        return float(x)
     except (TypeError, ValueError):
-        return "n/a"
+        return float("nan")
+
+
+def _fmt(x: Any, nd: int = 3) -> str:
+    v = _num(x)
     return f"{v:.{nd}f}" if np.isfinite(v) else "n/a"
 
 
 def ecology_findings(summary: dict[str, Any]) -> list[str]:
     """Findings for Phase 1: interior forest, policy sensitivity, guild agreement, autocorrelation."""
     out: list[str] = []
-    forest = float(summary.get("total_forest_ha") or 0.0)
-    if forest > 0 and summary.get("total_interior_core_ha") is not None:
-        core = float(summary["total_interior_core_ha"])
+    forest = _num(summary.get("total_forest_ha"))
+    core = _num(summary.get("total_interior_core_ha"))
+    if np.isfinite(forest) and forest > 0 and np.isfinite(core):
         out.append(
             f"{forest:,.0f} ha of tree cover, of which {core:,.0f} ha ({100 * core / forest:.0f}%) is "
             "interior forest (>100 m from an edge)."
@@ -51,13 +56,18 @@ def ecology_findings(summary: dict[str, Any]) -> list[str]:
         )
     corr = summary.get("guild_rank_correlations") or {}
     if corr:
-        rhos = {k: float(v.get("spearman_rho", np.nan)) for k, v in corr.items()}
-        k_min = min(rhos, key=lambda k: rhos[k] if np.isfinite(rhos[k]) else np.inf)
+        rhos = {k: _num((v or {}).get("spearman_rho")) for k, v in corr.items()}
+        rhos = {k: r for k, r in rhos.items() if np.isfinite(r)}
+    if corr and rhos:
+        k_min = min(rhos, key=rhos.__getitem__)
         out.append(
             f"Connectivity priorities agree least for {k_min.replace('_vs_', ' vs. ')} "
             f"(Spearman ρ = {_fmt(rhos[k_min])}); lower ρ means the chosen species guild changes which units matter."
         )
     mor = pd.DataFrame(summary.get("morans_i", []))
+    if not mor.empty and "morans_i" in mor:
+        mor["morans_i"] = pd.to_numeric(mor["morans_i"], errors="coerce")
+        mor = mor.dropna(subset=["morans_i"])
     if not mor.empty and "morans_i" in mor:
         if "p_value_positive" in mor:
             sig = mor[pd.to_numeric(mor["p_value_positive"], errors="coerce") < 0.05]["column"].tolist()
@@ -77,6 +87,9 @@ def ml_findings(classical_bench: dict[str, Any], deep_bench: dict[str, Any] | No
     task = classical_bench.get("primary_task", "the primary task")
     leak = pd.DataFrame(classical_bench.get("leakage_audit", []))
     if not leak.empty and "buffered_spatial_r2" in leak:
+        leak["buffered_spatial_r2"] = pd.to_numeric(leak["buffered_spatial_r2"], errors="coerce")
+        leak = leak.dropna(subset=["buffered_spatial_r2"])
+    if not leak.empty and "buffered_spatial_r2" in leak:
         best = leak.sort_values("buffered_spatial_r2", ascending=False).iloc[0]
         out.append(
             f"For `{task}`, the best classical model under buffered spatial CV is {best['model']} "
@@ -94,8 +107,11 @@ def ml_findings(classical_bench: dict[str, Any], deep_bench: dict[str, Any] | No
             f"spatial-block bootstrap interval above zero): {', '.join(better) if better else 'none'}."
         )
     test = classical_bench.get("residual_morans_test") or {}
-    if "p_value_positive" in test:
-        verdict = "significant" if float(test["p_value_positive"]) < 0.05 else "not significant"
+    p_resid = _num(test.get("p_value_positive"))
+    if "p_value_positive" in test and not np.isfinite(p_resid):
+        out.append("Residual spatial autocorrelation could not be tested (Moran's I undefined for these residuals).")
+    elif "p_value_positive" in test:
+        verdict = "significant" if p_resid < 0.05 else "not significant"
         out.append(
             f"Residual spatial autocorrelation is {verdict} (Moran's I = {_fmt(test['morans_i'])}, "
             f"permutation p = {_fmt(test['p_value_positive'], 4)})"
@@ -117,10 +133,12 @@ def ml_findings(classical_bench: dict[str, Any], deep_bench: dict[str, Any] | No
                 f"{_fmt(row['delta_r2_ci_high'])}])."
             )
         for model, cal in (deep_bench.get("uq_calibration") or {}).items():
+            if not np.isfinite(_num((cal or {}).get("raw_mc_dropout_coverage"))):
+                continue
             out.append(
-                f"{model}: raw MC Dropout covers {_fmt(100 * float(cal.get('raw_mc_dropout_coverage', np.nan)), 1)}% "
-                f"vs. {_fmt(100 * float(cal.get('target_coverage', np.nan)), 0)}% target; spatial conformal "
-                f"calibration gives {_fmt(100 * float(cal.get('conformalized_spatial_coverage', np.nan)), 1)}%."
+                f"{model}: raw MC Dropout covers {_fmt(100 * _num(cal.get('raw_mc_dropout_coverage')), 1)}% "
+                f"vs. {_fmt(100 * _num(cal.get('target_coverage')), 0)}% target; spatial conformal "
+                f"calibration gives {_fmt(100 * _num(cal.get('conformalized_spatial_coverage')), 1)}%."
             )
     return out
 
@@ -137,7 +155,9 @@ def footprint_findings(audit_df: pd.DataFrame) -> list[str]:
         f"Pareto-efficient models (skill vs. energy): {', '.join(pareto) or 'none'}; "
         f"Pareto-dominated: {', '.join(dominated) or 'none'}."
     )
-    eie = df[["model", "eie_skill_per_wh"]].replace([np.inf, -np.inf], np.nan).dropna()
+    eie = df[["model", "eie_skill_per_wh"]].copy()
+    eie["eie_skill_per_wh"] = pd.to_numeric(eie["eie_skill_per_wh"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    eie = eie.dropna()
     eie = eie[eie["eie_skill_per_wh"] > 0]
     if len(eie) >= 2:
         hi = eie.loc[eie["eie_skill_per_wh"].idxmax()]
@@ -195,8 +215,12 @@ def scenario_findings(scenarios_df: pd.DataFrame, jaccard_df: pd.DataFrame) -> l
                 + "."
             )
     sc = scenarios_df.set_index("scenario_id")
-    if "scenario_e_balanced" in sc.index:
-        pcts = [float(sc.loc["scenario_e_balanced", f"{k}_pct_of_max"]) for k in _SCENARIO_OBJECTIVES]
+    pcts = (
+        [_num(sc.loc["scenario_e_balanced"].get(f"{k}_pct_of_max")) for k in _SCENARIO_OBJECTIVES]
+        if "scenario_e_balanced" in sc.index and "scenario_e_balanced" not in empty
+        else []
+    )
+    if pcts and all(np.isfinite(pcts)):
         out.append(
             f"The balanced minimax scenario (E) reaches at least {min(pcts):.1f}% of every single-objective "
             f"maximum (carbon {pcts[0]:.1f}%, biodiversity {pcts[1]:.1f}%, connectivity {pcts[2]:.1f}%, "
@@ -239,8 +263,6 @@ def governance_findings(
                 "(excluded from the comparisons below, where zero cost and zero inequality would be misleading)."
             )
         df = df.drop(index=idle.index)
-        if df.empty:
-            return out
     leaders: dict[str, list[str]] = {}
     for col, higher, label in _REGIME_CRITERIA.values():
         if col not in df:
