@@ -230,3 +230,18 @@ def test_phase1_save_persists_effective_config(tmp_path) -> None:
     units = _synthetic_square_landscape(rows=2, cols=2)
     paths = save_ecology_baseline(cfg, units, units.iloc[0:0], {"n_units": 4}, tmp_path)
     assert StudyAreaConfig.from_yaml(paths["study_area_config"]) == cfg
+
+
+def test_morans_i_permutation_test_distinguishes_structure_from_noise() -> None:
+    import pandas as pd
+
+    rng = np.random.default_rng(0)
+    xs, ys = np.meshgrid(np.arange(20) * 250.0, np.arange(20) * 250.0)
+    x, y = xs.ravel(), ys.ravel()
+    df = pd.DataFrame(
+        {"centroid_x": x, "centroid_y": y, "smooth": np.sin(x / 1500) + np.cos(y / 1500), "noise": rng.normal(size=400)}
+    )
+    smooth = compute_morans_i(df, "smooth", n_permutations=199)
+    noise = compute_morans_i(df, "noise", n_permutations=199)
+    assert smooth["p_value_positive"] <= 0.01 and smooth["z_score"] > 5
+    assert noise["p_value_positive"] > 0.01

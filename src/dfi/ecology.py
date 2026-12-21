@@ -403,6 +403,21 @@ def extract_unit_features(
     gdf["sar_hh_mean_db"] = np.round(hh_s["mean"], 3)
     gdf["sar_hv_hh_ratio_db"] = np.round(rat_s["mean"], 3)
 
+    # 4b. Study-area boundary edge effect. Rasters stop at the bounding box, so forest
+    # beyond it is invisible: interior-core fraction is inflated and seed-source distance
+    # overstated for units near the boundary, and connectivity ignores patches outside
+    # (the classic landscape-metric boundary problem). Flag rather than silently trust them.
+    aoi_boundary = (
+        gpd.GeoDataFrame(geometry=[cfg.bbox_polygon_wgs84], crs="EPSG:4326")
+        .to_crs(gdf.crs)
+        .geometry.iloc[0]
+        .boundary
+    )
+    dist_boundary = gdf.geometry.centroid.distance(aoi_boundary).to_numpy(dtype=np.float64)
+    cell_half_width = 0.5 * np.sqrt(gdf["area_ha"].to_numpy(dtype=np.float64) * 10_000.0)
+    gdf["dist_to_aoi_boundary_m"] = np.round(dist_boundary, 1)
+    gdf["aoi_edge_effect"] = dist_boundary < (float(interior_edge_buffer_m) + cell_half_width)
+
     # 5. Vector distances (Roads, Waterways, Protected Areas, GBIF bias metadata, Sovereignty)
     centroids = gpd.GeoDataFrame(
         {"unit_id": gdf["unit_id"]},
@@ -1004,11 +1019,17 @@ def recommend_spatial_cv_design(
 def compute_morans_i(
     units_gdf: gpd.GeoDataFrame,
     column: str,
+    n_permutations: int = 0,
+    seed: int = 42,
 ) -> dict[str, float]:
-    """Compute Global Moran's I spatial autocorrelation using touching neighbors.
+    """Global Moran's I with optional permutation inference (edge-sharing neighbours).
 
-    High positive Moran's I (> 0.4) proves strong spatial dependence and
-    empirically justifies mandatory Spatial Block Cross-Validation in Phase 2.
+    Moran's I describes spatial dependence; on its own it is not evidence. With
+    ``n_permutations > 0`` the values are randomly reassigned to units
+    ``n_permutations`` times (conditional randomization) to obtain a pseudo
+    p-value ``(1 + #{I_perm >= I_obs}) / (1 + n_permutations)`` and a z-score,
+    so claims such as "the residuals remain spatially autocorrelated" are
+    tested rather than asserted.
     """
     vals = units_gdf[column].to_numpy(dtype=np.float64)
     valid = np.isfinite(vals)
@@ -1029,15 +1050,32 @@ def compute_morans_i(
     if w_sum == 0:
         return {"column": column, "morans_i": float("nan"), "expected_i": -1.0 / (len(y) - 1)}
 
-    num = float(np.sum(y_dev[i_idx] * y_dev[j_idx]))
     n = float(len(y))
-    morans_i = (n / w_sum) * (num / denom)
-    return {
+    scale = n / (w_sum * denom)
+    morans_i = scale * float(np.sum(y_dev[i_idx] * y_dev[j_idx]))
+    out: dict[str, float] = {
         "column": column,
         "morans_i": round(morans_i, 4),
         "expected_i": round(-1.0 / (n - 1.0), 4),
         "n_valid_units": int(n),
     }
+    if n_permutations > 0:
+        rng = np.random.default_rng(seed)
+        perm_i = np.empty(int(n_permutations), dtype=np.float64)
+        for k in range(int(n_permutations)):
+            z = rng.permutation(y_dev)
+            perm_i[k] = scale * float(np.sum(z[i_idx] * z[j_idx]))
+        sd = float(perm_i.std(ddof=1))
+        out.update(
+            {
+                "n_permutations": int(n_permutations),
+                "z_score": round((morans_i - float(perm_i.mean())) / sd, 3) if sd > 0 else float("nan"),
+                "p_value_positive": round(
+                    (1.0 + float(np.sum(perm_i >= morans_i))) / (1.0 + n_permutations), 4
+                ),
+            }
+        )
+    return out
 
 
 def save_ecology_baseline(

@@ -75,6 +75,9 @@ FORBIDDEN_FEATURE_COLS: frozenset[str] = frozenset(
         "is_restoration_candidate",
         "gbif_obs_count_biased",
         "gbif_species_count_biased",
+        # Position relative to the arbitrary bounding box is a coordinate proxy, not ecology
+        "dist_to_aoi_boundary_m",
+        "aoi_edge_effect",
     }
 )
 
@@ -840,6 +843,92 @@ def run_classification_leakage_benchmark(
     order = {name: i for i, name in enumerate(build_classical_classifier_registry(seed=seed))}
     leakage_df = leakage_df.sort_values("model", key=lambda s: s.map(order)).reset_index(drop=True)
     return metrics_df, leakage_df
+
+
+def compare_models_spatial_bootstrap(
+    y_true: np.ndarray,
+    oof_preds: dict[str, np.ndarray],
+    block_ids: np.ndarray,
+    reference: str,
+    n_boot: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Paired spatial-block bootstrap of skill differences against a reference model.
+
+    The Sustainable-AI question ("does a 3% gain justify 50x more compute?")
+    only makes sense if the gain is distinguishable from noise. Out-of-fold
+    errors are spatially autocorrelated, so resampling individual units would
+    understate uncertainty; instead whole spatial blocks are resampled with
+    replacement, and every model is scored on the *same* resampled units
+    (paired), which cancels shared landscape difficulty.
+
+    Returns one row per model with point estimates and ``(1 - alpha)``
+    percentile intervals for ``R^2`` and ``delta_r2 = R^2(model) - R^2(reference)``
+    (plus the RMSE ratio), the bootstrap share of replicates in which the model
+    beats the reference (``p_better``), and ``credibly_better`` /
+    ``credibly_worse`` flags (interval excludes zero).
+    """
+    if reference not in oof_preds:
+        raise KeyError(f"Reference model {reference!r} not in oof_preds {sorted(oof_preds)}.")
+    y = np.asarray(y_true, dtype=np.float64)
+    blocks = np.asarray(block_ids)
+    valid = np.isfinite(y)
+    for pred in oof_preds.values():
+        valid &= np.isfinite(np.asarray(pred, dtype=np.float64))
+    y, blocks = y[valid], blocks[valid]
+    preds = {k: np.asarray(v, dtype=np.float64)[valid] for k, v in oof_preds.items()}
+    unique_blocks, inverse = np.unique(blocks, return_inverse=True)
+    n_blocks = len(unique_blocks)
+    if n_blocks < 5:
+        raise ValueError(f"Only {n_blocks} spatial blocks; too few for a block bootstrap.")
+    members = [np.flatnonzero(inverse == b) for b in range(n_blocks)]
+
+    def _r2_rmse(yt: np.ndarray, yp: np.ndarray) -> tuple[float, float]:
+        ss_tot = float(np.sum((yt - yt.mean()) ** 2))
+        sse = float(np.sum((yt - yp) ** 2))
+        return (1.0 - sse / ss_tot if ss_tot > 0 else float("nan")), float(np.sqrt(sse / len(yt)))
+
+    rng = np.random.default_rng(seed)
+    names = list(preds)
+    boot_r2 = np.full((n_boot, len(names)), np.nan)
+    boot_rmse = np.full((n_boot, len(names)), np.nan)
+    for b in range(n_boot):
+        idx = np.concatenate([members[k] for k in rng.integers(0, n_blocks, n_blocks)])
+        for j, name in enumerate(names):
+            boot_r2[b, j], boot_rmse[b, j] = _r2_rmse(y[idx], preds[name][idx])
+
+    ref_j = names.index(reference)
+    lo_q, hi_q = 100 * alpha / 2, 100 * (1 - alpha / 2)
+    rows: list[dict[str, Any]] = []
+    for j, name in enumerate(names):
+        r2, rmse = _r2_rmse(y, preds[name])
+        d_r2 = boot_r2[:, j] - boot_r2[:, ref_j]
+        ratio = boot_rmse[:, j] / np.maximum(boot_rmse[:, ref_j], 1e-12)
+        d_lo, d_hi = np.nanpercentile(d_r2, [lo_q, hi_q])
+        rows.append(
+            {
+                "model": name,
+                "reference": reference,
+                "r2": round(r2, 4),
+                "r2_ci_low": round(float(np.nanpercentile(boot_r2[:, j], lo_q)), 4),
+                "r2_ci_high": round(float(np.nanpercentile(boot_r2[:, j], hi_q)), 4),
+                "rmse": round(rmse, 4),
+                "delta_r2": round(r2 - _r2_rmse(y, preds[reference])[0], 4),
+                "delta_r2_ci_low": round(float(d_lo), 4),
+                "delta_r2_ci_high": round(float(d_hi), 4),
+                "rmse_ratio_ci_low": round(float(np.nanpercentile(ratio, lo_q)), 4),
+                "rmse_ratio_ci_high": round(float(np.nanpercentile(ratio, hi_q)), 4),
+                "p_better": round(float(np.nanmean(d_r2 > 0)), 4),
+                "credibly_better": bool(name != reference and d_lo > 0),
+                "credibly_worse": bool(name != reference and d_hi < 0),
+                "n_units": len(y),
+                "n_blocks": int(n_blocks),
+                "n_boot": int(n_boot),
+                "ci_level": round(1 - alpha, 3),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def fit_spatial_conformal_quantile_intervals(

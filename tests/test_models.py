@@ -232,3 +232,22 @@ def test_disturbance_occurrence_classification_progression() -> None:
     buff = metrics[metrics["cv_scheme"] == "buffered_spatial_block"].set_index("model")
     assert buff.loc["LogisticRegression", "roc_auc"] > 0.70
     assert buff.loc["LogisticRegression", "brier"] < buff.loc["DummyPrior", "brier"]
+
+
+def test_paired_spatial_block_bootstrap_separates_real_gains_from_noise() -> None:
+    from dfi.models import compare_models_spatial_bootstrap
+
+    rng = np.random.default_rng(3)
+    blocks = np.repeat(np.arange(30), 30)
+    y = rng.normal(0, 1, 30)[blocks] + rng.normal(0, 1, len(blocks))
+    preds = {
+        "RidgeLinear": 0.6 * y + rng.normal(0, 0.7, len(y)),
+        "Better": 0.9 * y + rng.normal(0, 0.3, len(y)),
+        "SameAsRidge": 0.6 * y + rng.normal(0, 0.7, len(y)),
+        "Noise": rng.normal(0, 1, len(y)),
+    }
+    out = compare_models_spatial_bootstrap(y, preds, blocks, reference="RidgeLinear", n_boot=300).set_index("model")
+    assert out.loc["Better", "credibly_better"] and out.loc["Better", "delta_r2_ci_low"] > 0
+    assert not out.loc["SameAsRidge", "credibly_better"]  # equal-skill model: interval spans 0
+    assert out.loc["Noise", "credibly_worse"]
+    assert out.loc["RidgeLinear", "delta_r2"] == 0.0
