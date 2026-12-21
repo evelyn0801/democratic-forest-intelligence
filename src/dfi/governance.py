@@ -86,7 +86,16 @@ class RegimeSpec:
     enforceable_equity_guardrail: bool
     strengths_hypothesis: str
     vulnerabilities_hypothesis: str
+    #: "ecology_led" regimes are candidates for recommendation; "comparison" regimes
+    #: (profit-driven allocation) are modelled for contrast, never as recommendations.
+    analytical_role: str = "ecology_led"
 
+
+#: Regime roles and their plain-language meaning, written into every comparison table
+REGIME_ROLES: dict[str, str] = {
+    "ecology_led": "Candidate: ecological objectives drive selection",
+    "comparison": "Comparison only: profit-driven allocation, modelled for contrast, not recommended",
+}
 
 DEFAULT_REGIME_SPECS: tuple[RegimeSpec, ...] = (
     RegimeSpec(
@@ -121,6 +130,7 @@ DEFAULT_REGIME_SPECS: tuple[RegimeSpec, ...] = (
             "canopy equity; severe under-investment at low carbon prices; downside "
             "NPV insolvency risk under CQR carbon uncertainty."
         ),
+        analytical_role="comparison",
     ),
     RegimeSpec(
         regime_id="2_regulated_capitalism",
@@ -155,6 +165,7 @@ DEFAULT_REGIME_SPECS: tuple[RegimeSpec, ...] = (
             "prioritizes carbon-monetizable parcels over low-canopy neighborhood equity; "
             "vulnerable to regulatory capture if floors are weakened."
         ),
+        analytical_role="comparison",
     ),
     RegimeSpec(
         regime_id="3_public_infrastructure",
@@ -365,6 +376,7 @@ class RegimeResult:
     riparian_area_share_pct: float
     pathway_breakdown: dict[str, int]
     solve_sec: float
+    analytical_role: str = "ecology_led"
 
 
 def present_value_factor(discount_rate: float, horizon_years: int = 30) -> float:
@@ -1091,6 +1103,7 @@ def _evaluate_regime_solution(
         riparian_area_share_pct=round(rip_share, 1),
         pathway_breakdown=sel["restoration_pathway"].value_counts().to_dict() if n_sel else {},
         solve_sec=round(solve_sec, 4),
+        analytical_role=spec.analytical_role,
     )
 
 
@@ -1452,6 +1465,8 @@ def run_governance_suite(
 
     sel_cols = [f"sel_{s.regime_id}" for s in DEFAULT_REGIME_SPECS]
     enriched["regime_consensus_count"] = enriched[sel_cols].sum(axis=1).astype(int)
+    eco_cols = [f"sel_{s.regime_id}" for s in DEFAULT_REGIME_SPECS if s.analytical_role == "ecology_led"]
+    enriched["ecology_led_consensus_count"] = enriched[eco_cols].sum(axis=1).astype(int)
 
     comparison_df = results_to_comparison_df(regime_results)
     jaccard_df = compute_regime_jaccard_matrix(regime_results)
@@ -1494,6 +1509,12 @@ def run_governance_suite(
         "ecological_reference_maxima": {k: round(v, 4) for k, v in eco_maxima.items()},
         "regimes": comparison_df.drop(columns=["pathway_breakdown"]).to_dict(orient="records"),
         "jaccard_overlap": jaccard_df.to_dict(),
+        "regime_roles": {s.regime_id: s.analytical_role for s in DEFAULT_REGIME_SPECS},
+        "regime_role_definitions": dict(REGIME_ROLES),
+        "ecology_led_consensus_counts": {
+            str(k): int(v)
+            for k, v in enriched["ecology_led_consensus_count"].value_counts().sort_index().items()
+        },
         "regime_consensus_counts": {
             str(k): int(v)
             for k, v in enriched["regime_consensus_count"].value_counts().sort_index().items()

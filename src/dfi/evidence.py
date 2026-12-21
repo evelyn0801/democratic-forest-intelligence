@@ -226,6 +226,22 @@ def scenario_findings(scenarios_df: pd.DataFrame, jaccard_df: pd.DataFrame) -> l
             f"maximum (carbon {pcts[0]:.1f}%, biodiversity {pcts[1]:.1f}%, connectivity {pcts[2]:.1f}%, "
             f"resilience {pcts[3]:.1f}%)."
         )
+    if "scenario_g_conservation_first" in sc.index and "scenario_g_conservation_first" not in empty:
+        g = [_num(sc.loc["scenario_g_conservation_first"].get(f"{k}_pct_of_max")) for k in _SCENARIO_OBJECTIVES]
+        if all(np.isfinite(g)):
+            out.append(
+                f"The conservation-first default (G: biodiversity 35%, connectivity 25%, resilience 25%, "
+                f"carbon 15%) reaches biodiversity {g[1]:.1f}%, connectivity {g[2]:.1f}%, resilience "
+                f"{g[3]:.1f}% and carbon {g[0]:.1f}% of each single-objective maximum; it is the suggested "
+                "starting point for deliberation, not a final decision."
+            )
+    if "habitat_priority_ha_eq" in scenarios_df and pd.to_numeric(
+        scenarios_df["habitat_priority_ha_eq"], errors="coerce"
+    ).fillna(0).gt(0).any():
+        out.append(
+            "A supplied habitat layer contributes half of the biodiversity objective in every scenario; "
+            "compare habitat_priority_ha_eq across scenarios to see how much known habitat each one restores."
+        )
     if "scenario_f_community" in sc.index:
         out.append("Scenario F reflects the community-supplied priority layer; compare its map with A–E directly.")
     return out
@@ -263,6 +279,14 @@ def governance_findings(
                 "(excluded from the comparisons below, where zero cost and zero inequality would be misleading)."
             )
         df = df.drop(index=idle.index)
+    comparison_names: set[str] = set()
+    if "analytical_role" in df:
+        comparison_names = {str(k) for k, v in df["analytical_role"].items() if str(v) == "comparison"}
+        if comparison_names:
+            out.append(
+                f"{', '.join(sorted(comparison_names))}: profit-driven comparison regimes, reported for "
+                "contrast rather than as recommendations; they are marked \"(comparison)\" below."
+            )
     leaders: dict[str, list[str]] = {}
     for col, higher, label in _REGIME_CRITERIA.values():
         if col not in df:
@@ -272,7 +296,8 @@ def governance_findings(
             continue
         winner = vals.idxmax() if higher else vals.idxmin()
         leaders.setdefault(str(winner), []).append(label)
-        out.append(f"{label[0].upper()}{label[1:]}: {winner} ({_fmt(vals[winner], 3 if 'gini' in col else 1)}).")
+        tag = " (comparison)" if str(winner) in comparison_names else ""
+        out.append(f"{label[0].upper()}{label[1:]}: {winner}{tag} ({_fmt(vals[winner], 3 if 'gini' in col else 1)}).")
     if len(leaders) > 1:
         out.append("No single regime leads every criterion under these assumptions.")
     elif len(leaders) == 1:

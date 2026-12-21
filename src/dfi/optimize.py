@@ -82,6 +82,22 @@ DEFAULT_PATHWAY_ECONOMICS: dict[str, dict[str, float]] = {
 #: Optional community-defined objective (only present when a community-supplied layer is attached)
 COMMUNITY_OBJECTIVE_COL = "b_community_priority_ha_eq"
 
+#: Ecology-led default priority weights: biodiversity, connectivity and resilience
+#: together outweigh carbon (85% vs 15%). Used by Scenario G, as the starting point
+#: for deliberation sliders, and whenever stakeholder feedback leaves weights unset.
+CONSERVATION_FIRST_WEIGHTS: dict[str, float] = {
+    "carbon": 0.15,
+    "biodiversity": 0.35,
+    "connectivity": 0.25,
+    "resilience": 0.25,
+}
+
+#: Reported habitat-priority benefit (only present when a habitat layer is attached)
+HABITAT_OBJECTIVE_COL = "b_habitat_priority_ha_eq"
+
+#: Default share of the biodiversity objective taken by a supplied habitat layer
+DEFAULT_HABITAT_PRIORITY_SHARE = 0.5
+
 #: Physical resource columns that can be capped through ``ResourceConstraints.extra_caps``
 RESOURCE_COLUMNS: dict[str, str] = {
     "water_m3": "unit_water_m3",
@@ -194,6 +210,7 @@ class ScenarioSolution:
     pathway_breakdown: dict[str, int]
     solve_sec: float
     community_priority_ha_eq: float = 0.0
+    habitat_priority_ha_eq: float = 0.0
     resource_use: dict[str, float] = field(default_factory=dict)
 
 
@@ -209,14 +226,44 @@ def _minmax_scale(arr: np.ndarray) -> np.ndarray:
     return np.clip((np.nan_to_num(a, nan=lo) - lo) / (hi - lo), 0.0, 1.0)
 
 
+def _priority_scale(arr: np.ndarray) -> np.ndarray:
+    """Scale a locally supplied priority layer to [0, 1] without inventing priority.
+
+    Values already in [0, 1] (e.g., ``local_<key>_frac`` coverage shares) are kept
+    as they are; other non-negative values are divided by their maximum. Missing
+    values and non-positive values mean "no stated priority" (0). Unlike
+    :func:`_minmax_scale`, a sparse layer (most units 0) never collapses to a
+    uniform 0.5, which would silently erase the layer's signal.
+    """
+    a = pd.to_numeric(pd.Series(np.asarray(arr).ravel()), errors="coerce").to_numpy(dtype=np.float64)
+    a = np.where(np.isfinite(a), np.maximum(a, 0.0), 0.0)
+    top = float(a.max()) if len(a) else 0.0
+    if top <= 1e-12:
+        return np.zeros_like(a)
+    if top <= 1.0:
+        return a
+    return a / top
+
+
 def build_candidate_optimization_table(
     units_gdf: gpd.GeoDataFrame,
     regional_forest_agb_mg_per_ha: float = 110.0,
     connectivity_col: str = "delta_pc_rel_pct",
     pathway_economics: dict[str, dict[str, float]] | None = None,
     community_priority_col: str | None = None,
+    habitat_priority_col: str | None = None,
+    habitat_priority_share: float = DEFAULT_HABITAT_PRIORITY_SHARE,
 ) -> gpd.GeoDataFrame:
     """Compute the 4 biophysical objectives, uncertainty bounds, and costs for candidates.
+
+    ``habitat_priority_col`` optionally names a planning-unit column from a
+    supplied habitat layer (species-at-risk or critical habitat, a natural-heritage
+    system, rare ecological communities), usually ``local_<key>_frac`` from
+    ``dfi.local_layers``. Because it records where species actually are, it
+    takes ``habitat_priority_share`` (default 50%) of the biodiversity objective,
+    the rest coming from the habitat-quality proxy. It therefore shapes every
+    scenario and governance regime, not only one. The habitat benefit is also
+    reported separately as ``b_habitat_priority_ha_eq``.
 
     ``community_priority_col`` optionally names a planning-unit column carrying
     *locally defined* ecological or cultural priorities (higher = higher
@@ -318,6 +365,22 @@ def build_candidate_optimization_table(
         + 0.10 * low_disturb
         + 0.10 * road_quiet
     )
+    cands["bio_proxy_score"] = np.round(bio_quality, 4)
+    if habitat_priority_col:
+        if habitat_priority_col not in cands.columns:
+            raise KeyError(
+                f"habitat_priority_col {habitat_priority_col!r} not found; attach the habitat "
+                "layer with dfi.local_layers.attach_local_layers() first."
+            )
+        share = float(habitat_priority_share)
+        if not 0.0 <= share <= 1.0:
+            raise ValueError(f"habitat_priority_share must be in [0, 1], got {share}.")
+        hab = _priority_scale(cands[habitat_priority_col].to_numpy())
+        cands["habitat_priority_score"] = np.round(hab, 4)
+        cands[HABITAT_OBJECTIVE_COL] = np.round(area_ha * hab, 4)
+        cands.attrs["habitat_priority_source_col"] = habitat_priority_col
+        cands.attrs["habitat_priority_share"] = share
+        bio_quality = (1.0 - share) * bio_quality + share * hab
     cands["bio_quality_score"] = np.round(bio_quality, 4)
     cands["b_biodiversity_ha_eq"] = np.round(area_ha * bio_quality, 4)
 
@@ -369,8 +432,7 @@ def build_candidate_optimization_table(
                 f"community_priority_col {community_priority_col!r} not found; attach the "
                 "community layer with dfi.local_layers.attach_local_layers() first."
             )
-        prio = pd.to_numeric(cands[community_priority_col], errors="coerce").to_numpy(dtype=np.float64)
-        cands["community_priority_score"] = np.round(np.where(np.isfinite(prio), _minmax_scale(prio), 0.0), 4)
+        cands["community_priority_score"] = np.round(_priority_scale(cands[community_priority_col].to_numpy()), 4)
         cands[COMMUNITY_OBJECTIVE_COL] = np.round(area_ha * cands["community_priority_score"], 4)
         cands.attrs["community_priority_source_col"] = community_priority_col
 
@@ -463,6 +525,11 @@ def _summarize_solution(
         community_priority_ha_eq=(
             round(float(sel[COMMUNITY_OBJECTIVE_COL].sum()), 2)
             if COMMUNITY_OBJECTIVE_COL in sel.columns
+            else 0.0
+        ),
+        habitat_priority_ha_eq=(
+            round(float(sel[HABITAT_OBJECTIVE_COL].sum()), 2)
+            if HABITAT_OBJECTIVE_COL in sel.columns
             else 0.0
         ),
         resource_use={
@@ -610,7 +677,7 @@ def run_scenarios_a_through_e(
     cands: gpd.GeoDataFrame,
     constraints: ResourceConstraints,
 ) -> tuple[dict[str, ScenarioSolution], pd.DataFrame, pd.DataFrame]:
-    """Solve canonical Scenarios A-E and compute spatial Jaccard conflict matrix."""
+    """Solve Scenarios A-E and G (plus F with a community layer) and their Jaccard overlap matrix."""
     # Small lexicographic tie-breaker (1e-4) keeps anchor solutions Pareto-efficient
     sol_a = solve_weighted_milp_scenario(
         cands, constraints,
@@ -645,12 +712,22 @@ def run_scenarios_a_through_e(
     }
     sol_e = solve_minimax_balanced_scenario(cands, constraints, anchor_maxima=anchor_maxima)
 
+    # Scenario G: the ecology-led default (biodiversity, connectivity and resilience
+    # together outweigh carbon). It is the recommended starting point for deliberation.
+    sol_g = solve_weighted_milp_scenario(
+        cands, constraints,
+        dict(CONSERVATION_FIRST_WEIGHTS),
+        scenario_id="scenario_g_conservation_first",
+        label="Scenario G — Conservation-First (ecology-led default weights)",
+    )
+
     solutions = {
         "scenario_a_carbon": sol_a,
         "scenario_b_biodiversity": sol_b,
         "scenario_c_connectivity": sol_c,
         "scenario_d_resilience": sol_d,
         "scenario_e_balanced": sol_e,
+        "scenario_g_conservation_first": sol_g,
     }
     # Scenario F exists only when a community-supplied priority layer was attached:
     # priorities are locally defined (e.g., by an Indigenous Nation or community
@@ -686,6 +763,7 @@ def run_scenarios_a_through_e(
                 "resilience_ha_eq": s.resilience_ha_eq,
                 "resilience_pct_of_max": round(100.0 * s.resilience_ha_eq / max(anchor_maxima["resilience"], 1e-9), 1),
                 "community_priority_ha_eq": s.community_priority_ha_eq,
+                "habitat_priority_ha_eq": s.habitat_priority_ha_eq,
                 **{f"{k}_used": v for k, v in s.resource_use.items()},
                 "solve_sec": s.solve_sec,
             }
@@ -898,8 +976,9 @@ def evaluate_uncertainty_robustness(
     inside each unit's 90% CQR interval ``[b_carbon_tco2e_low, b_carbon_tco2e_high]``
     and solves the exact MILP each time. Units with ``selection_prob >= 0.80``
     are robust "no-regret" sites; intermediate probabilities expose decision risk.
+    ``weights`` default to the ecology-led :data:`CONSERVATION_FIRST_WEIGHTS`.
     """
-    w = weights or {"carbon": 0.25, "biodiversity": 0.25, "connectivity": 0.25, "resilience": 0.25}
+    w = weights or dict(CONSERVATION_FIRST_WEIGHTS)
     rng = np.random.default_rng(seed)
     lo = cands["b_carbon_tco2e_low"].to_numpy(dtype=np.float64)
     hi = cands["b_carbon_tco2e_high"].to_numpy(dtype=np.float64)
@@ -975,11 +1054,13 @@ def apply_stakeholder_feedback(
         out["b_carbon_tco2e"] = out["b_carbon_tco2e_low"]
 
     raw_w = feedback.get("objective_weights", {}) or {}
-    weights = {k: max(0.0, float(raw_w.get(k, 0.25))) for k in OBJECTIVE_COLS}
+    weights = {k: max(0.0, float(raw_w.get(k, CONSERVATION_FIRST_WEIGHTS[k]))) for k in OBJECTIVE_COLS}
     if float(raw_w.get("community", 0.0)) > 0 and COMMUNITY_OBJECTIVE_COL in out.columns:
         weights["community"] = float(raw_w["community"])
     total = sum(weights.values())
-    weights = {k: (v / total if total > 0 else 0.25) for k, v in weights.items()}
+    weights = (
+        {k: v / total for k, v in weights.items()} if total > 0 else dict(CONSERVATION_FIRST_WEIGHTS)
+    )
 
     provenance = {
         "schema": FEEDBACK_SCHEMA,

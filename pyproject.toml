@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "democratic-forest-intelligence"
-version = "0.2.0"
+version = "0.3.0"
 description = "Universal, ecologically constrained, and democratically governed AI toolkit for forest restoration."
 readme = "README.md"
 license = {text = "Apache-2.0"}
