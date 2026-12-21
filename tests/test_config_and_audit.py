@@ -21,6 +21,18 @@ from dfi.data import (
 )
 
 
+@dataclass
+class _FakeStacItem:
+    id: str
+    properties: dict[str, Any]
+
+
+def _fake_item(item_id: str, dt: str, cloud: float, pb: str) -> _FakeStacItem:
+    return _FakeStacItem(
+        item_id, {"datetime": dt, "eo:cloud_cover": cloud, "s2:processing_baseline": pb}
+    )
+
+
 def test_presets_load_and_compute_metric_utm() -> None:
     presets = list_presets()
     assert {
@@ -181,3 +193,102 @@ def test_gbif_road_bias_detection() -> None:
     assert res["status"] == "ok"
     assert res["roadside_bias_detected"] is True
     assert res["median_distance_ratio"] < 0.2
+
+
+def test_presets_are_packaged_and_env_override(tmp_path, monkeypatch) -> None:
+    from dfi import config as cfg_mod
+
+    packaged = cfg_mod._default_presets_path()
+    assert packaged.name == "study_areas.yaml"
+    assert packaged.parent.name == "presets" and packaged.parent.parent.name == "dfi"
+
+    custom = tmp_path / "my_presets.yaml"
+    custom.write_text(
+        "presets:\n  tiny_forest:\n    name: Tiny\n    bbox: [-75.9, 45.4, -75.85, 45.43]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(cfg_mod.PRESETS_ENV_VAR, str(custom))
+    assert list_presets() == ["tiny_forest"]
+    assert load_preset("tiny_forest").name == "Tiny"
+    monkeypatch.setenv(cfg_mod.PRESETS_ENV_VAR, str(tmp_path / "missing.yaml"))
+    with pytest.raises(FileNotFoundError):
+        list_presets()
+
+
+def test_config_yaml_roundtrip_tolerates_derived_keys(tmp_path) -> None:
+    import warnings
+
+    import yaml
+
+    cfg = load_preset("waterloo_grand_river")
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(cfg.to_dict()), encoding="utf-8")  # includes utm_epsg etc.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert StudyAreaConfig.from_yaml(path) == cfg
+    cfg.to_yaml(tmp_path / "plain.yaml")
+    assert StudyAreaConfig.from_yaml(tmp_path / "plain.yaml") == cfg
+
+
+def test_growing_season_is_leap_year_aware() -> None:
+    cfg = StudyAreaConfig.from_bbox(
+        "leap", "Leap", (-46.0, -24.0, -45.8, -23.9), growing_season_months=(11, 2)
+    )
+    assert cfg.growing_season_range(2024) == "2023-11-01/2024-02-29"
+    assert cfg.growing_season_range(2023) == "2022-11-01/2023-02-28"
+
+
+def test_sar_mosaic_year_never_postdates_baseline() -> None:
+    assert load_preset("cascadia_mckenzie_fire").sar_mosaic_year() == 2019  # pre-2020 fire
+    assert load_preset("ottawa_gatineau_corridor").sar_mosaic_year() == 2020  # pre-2022 derecho
+    late = load_preset("ottawa_gatineau_corridor", baseline_year=2023, recent_year=2025)
+    assert late.sar_mosaic_year() == 2021
+    early = load_preset("ottawa_gatineau_corridor", baseline_year=2012, recent_year=2020)
+    assert early.sar_mosaic_year() == 2015  # earliest available (loader flags post_baseline)
+
+
+def test_sentinel2_scene_selection_is_chronological() -> None:
+    from dfi.data import select_clearest_scenes_chronological
+
+    items = [
+        _fake_item("S2B_MSIL2A_20230805_N0509_R1_T18TVR", "2023-08-05T16:00:00Z", 1.0, "05.09"),
+        _fake_item("S2A_MSIL2A_20230610_N0509_R1_T18TVR", "2023-06-10T16:00:00Z", 2.0, "05.09"),
+        _fake_item("S2A_MSIL2A_20230701_N0400_R1_T18TVR", "2023-07-01T16:00:00Z", 30.0, "04.00"),
+        _fake_item("S2B_MSIL2A_20230720_N0509_R1_T18TVR", "2023-07-20T16:00:00Z", 0.5, "05.09"),
+    ]
+    picked = select_clearest_scenes_chronological(items, max_scenes=3)
+    # The 30%-cloud scene is dropped, and the rest are in date order (stack order)
+    assert [it.properties["datetime"][:10] for it in picked] == [
+        "2023-06-10",
+        "2023-07-20",
+        "2023-08-05",
+    ]
+
+
+def test_overpass_multipolygon_relation_assembly() -> None:
+    from dfi.data import _overpass_relation_to_geometry, _overpass_relations_to_gdf
+
+    def _way(coords, role):
+        return {
+            "type": "way",
+            "role": role,
+            "geometry": [{"lon": x, "lat": y} for x, y in coords],
+        }
+
+    # Outer ring split across two member ways + one inner hole
+    relation = {
+        "type": "relation",
+        "id": 42,
+        "tags": {"boundary": "protected_area", "name": "Test Park"},
+        "members": [
+            _way([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], "outer"),
+            _way([(1.0, 1.0), (0.0, 1.0), (0.0, 0.0)], "outer"),
+            _way([(0.4, 0.4), (0.6, 0.4), (0.6, 0.6), (0.4, 0.6), (0.4, 0.4)], "inner"),
+        ],
+    }
+    geom = _overpass_relation_to_geometry(relation)
+    assert geom is not None
+    assert abs(geom.area - (1.0 - 0.04)) < 1e-9
+
+    gdf = _overpass_relations_to_gdf([relation], lambda t: t.get("boundary") == "protected_area")
+    assert len(gdf) == 1 and int(gdf["osm_id"].iloc[0]) == 42

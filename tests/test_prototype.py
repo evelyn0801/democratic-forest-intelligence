@@ -248,6 +248,72 @@ def test_deliberation_session_visuals_and_briefing_export(tmp_path: Path) -> Non
     fmap = build_proposal_folium_map(bundle, p2, compare_regime_id="1_market_allocation")
     html = fmap._repr_html_()
     assert "leaflet" in html.lower()
+    # Vectorized rendering: one GeoJSON object per layer, not one per hexagon
+    import folium
+
+    n_geojson = sum(isinstance(ch, folium.GeoJson) for ch in _walk_children(fmap))
+    assert 1 <= n_geojson <= 6
+
+
+def _walk_children(element):  # type: ignore[no-untyped-def]
+    for child in element._children.values():
+        yield child
+        yield from _walk_children(child)
+
+
+def test_layer3_ledger_reads_notebook04_schema(tmp_path: Path) -> None:
+    sdir = _build_temp_study_dir(tmp_path)
+    (sdir / "sustainable_ai_audit.json").write_text(
+        json.dumps(
+            {
+                "recommended_default_model": "RidgeLinear",
+                "model_cost_tags": {
+                    "RidgeLinear": {"energy_wh_mid": 0.0021, "oof_r2": 0.41},
+                    "PyTorchPatchCNN": {"energy_wh_mid": 3.7, "oof_r2": 0.43},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ledger = DeliberationSession(load_study_bundle(sdir)).ledger
+    assert ledger.upstream_model_name == "RidgeLinear"
+    assert ledger.upstream_train_energy_wh == 0.0021
+    assert ledger.upstream_cnn_energy_wh == 3.7
+    assert ledger.upstream_cost_source == "layer3_audit"
+
+
+def test_feedback_export_closes_the_loop_into_phase5(tmp_path: Path) -> None:
+    from dfi.optimize import apply_stakeholder_feedback, run_scenarios_a_through_e
+    from dfi.prototype import FEEDBACK_FILENAME, load_feedback_constraints
+
+    sdir = _build_temp_study_dir(tmp_path)
+    bundle = load_study_bundle(sdir)
+    session = DeliberationSession(bundle)
+    prop = session.evaluate_and_record(
+        StakeholderPreferences(
+            proposal_name="Assembly",
+            regime_id="6_participatory_democratic",
+            optimization_strategy="minimax_balanced",
+            max_budget=180_000.0,
+            max_area_ha=40.0,
+            max_labor_days=800.0,
+            use_cqr_conservative_carbon=True,
+            apply_fpic_sovereignty_mask=True,
+        )
+    )
+    path = session.save_feedback_constraints()
+    assert path == sdir / FEEDBACK_FILENAME
+    feedback = load_feedback_constraints(sdir)
+    assert feedback is not None
+    assert feedback["carbon_mode"] == "cqr_lower_bound"
+    assert len(feedback["excluded_unit_ids"]) == prop.n_fpic_excluded
+
+    filtered, cons, _weights, _ = apply_stakeholder_feedback(bundle.candidates, feedback)
+    assert len(filtered) == len(bundle.candidates) - prop.n_fpic_excluded
+    assert cons.max_budget == 180_000.0
+    solutions, _, _ = run_scenarios_a_through_e(filtered, cons)
+    excluded = set(feedback["excluded_unit_ids"])
+    assert all(not (set(s.selected_unit_ids) & excluded) for s in solutions.values())
 
 
 def test_streamlit_app_syntax_is_valid() -> None:

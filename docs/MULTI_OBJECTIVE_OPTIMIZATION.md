@@ -24,5 +24,22 @@ Unit costs $c_i$ and crew labor $\ell_i$ vary realistically by intervention path
 ## 4. Solvers & Robustness Audits
 
 - **Exact HiGHS MILP (`scipy.optimize.milp`):** Solves extreme anchor Scenarios A–D, an exact **Augmented Chebyshev Minimax** compromise (Scenario E), and exact 2D **$\epsilon$-constraint** Pareto curves (capturing non-convex discrete portfolios missed by weighted sums).
-- **4-Objective NSGA-II (`pymoo`):** Simultaneously traces the 4D non-dominated trade-off cloud for interactive deliberation in Phase 7.
+- **Honest solver status:** Every MILP solution is labeled `optimal` (proven within `mip_rel_gap`) or `time_limit_feasible` (best incumbent when the time limit is reached); infeasible problems are reported, never silently relabeled.
+- **4-Objective NSGA-II (`pymoo`):** Simultaneously traces the 4D non-dominated trade-off cloud for interactive deliberation in Phase 7. Bit-flip mutation is applied to every offspring with a per-bit flip probability of ≈ 2/n (`BitflipMutation(prob=1.0, prob_var=2/n)`), so the search keeps exploring beyond the greedy seed portfolios.
 - **Monte Carlo CQR Robustness & Cross-Scenario Consensus:** Identifies "no-regret" sites selected across predictive uncertainty draws and competing priorities vs. contested sites requiring democratic governance.
+
+## 5. Known Approximation: Additive Connectivity
+
+$B_{\text{connectivity}}$ sums per-unit marginal $\Delta PC$ values. This is exact for a single
+unit insertion but ignores synergies (and redundancies) when many adjacent units are restored
+together. Re-evaluate any shortlisted portfolio with Phase 1's
+`compute_landscape_connectivity()` before presenting connectivity outcomes as final.
+
+## 6. Closing the Democratic Feedback Loop
+
+A proposal deliberated in Notebook 07 or `app.py` can be exported as
+`stakeholder_feedback.json` (`schema = dfi.stakeholder_feedback/v1`).
+`apply_stakeholder_feedback()` converts it into **new constraints** for this optimizer —
+upstream exclusions (FPIC/sovereignty, grassland precaution), deliberated budget/area/labor
+caps, risk posture (CQR lower-bound carbon), and objective weights — and Notebook 05
+recomputes all scenarios and frontiers under them (`APPLY_STAKEHOLDER_FEEDBACK = True`).

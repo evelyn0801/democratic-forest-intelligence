@@ -12,7 +12,6 @@ metric hexagonal planning-unit dataset with:
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +30,7 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 
 from dfi.config import StudyAreaConfig
+from dfi.utils import write_json
 
 # Landscape movement resistance weights by ESA WorldCover class (1 = lowest cost).
 # Higher values represent greater movement friction for forest-dependent species.
@@ -956,7 +956,7 @@ def save_ecology_baseline(
     units_gdf.to_parquet(units_path)
     if len(patches_gdf) > 0:
         patches_gdf.to_parquet(patches_path)
-    summary_path.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    write_json(summary_path, summary_payload)
 
     return {
         "planning_units": units_path,

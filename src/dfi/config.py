@@ -7,8 +7,11 @@ editing analysis code.
 
 from __future__ import annotations
 
+import calendar
 import math
-from dataclasses import asdict, dataclass, field
+import os
+import warnings
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -95,16 +98,37 @@ COMPUTE_REGIONS: dict[str, dict[str, Any]] = {
 
 DEFAULT_EXCLUDED_WORLDCOVER: tuple[int, ...] = (50, 70, 80, 90, 95, 100)
 
+# Annual JAXA ALOS-2 PALSAR-2 25 m mosaics published in the Planetary Computer
+# ``alos-palsar-mosaic`` collection. Used to pick a SAR epoch that does not
+# post-date the baseline year (see :meth:`StudyAreaConfig.sar_mosaic_year`).
+ALOS_PALSAR_MOSAIC_YEARS: tuple[int, ...] = (2015, 2016, 2017, 2018, 2019, 2020, 2021)
+
+#: Environment variable that can point ``dfi`` at an institution-maintained presets YAML.
+PRESETS_ENV_VAR = "DFI_PRESETS_PATH"
+
+_PACKAGED_PRESETS = Path(__file__).resolve().parent / "presets" / "study_areas.yaml"
+
 
 def _default_presets_path() -> Path:
-    """Locate ``configs/study_areas.yaml`` relative to the repo root."""
-    here = Path(__file__).resolve()
-    for parent in [here.parent.parent.parent, Path.cwd()]:
-        candidate = parent / "configs" / "study_areas.yaml"
-        if candidate.exists():
-            return candidate
+    """Locate the study-area presets YAML.
+
+    Resolution order:
+    1. ``$DFI_PRESETS_PATH`` (institution-maintained override file)
+    2. The presets YAML shipped *inside* the installed ``dfi`` package, so
+       ``pip install git+https://...`` and Colab installs work without a repo
+       checkout.
+    """
+    env_path = os.environ.get(PRESETS_ENV_VAR, "").strip()
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        if not candidate.exists():
+            raise FileNotFoundError(f"${PRESETS_ENV_VAR} points to a missing file: {candidate}")
+        return candidate
+    if _PACKAGED_PRESETS.exists():
+        return _PACKAGED_PRESETS
     raise FileNotFoundError(
-        "Could not locate configs/study_areas.yaml. Pass an explicit path to load_preset()."
+        "Could not locate the packaged presets file (dfi/presets/study_areas.yaml). "
+        f"Reinstall dfi, set ${PRESETS_ENV_VAR}, or pass an explicit presets_path."
     )
 
 
@@ -275,12 +299,28 @@ class StudyAreaConfig:
         """Return an ISO-8601 STAC datetime interval for the growing season."""
         assert self.growing_season_months is not None
         m_start, m_end = self.growing_season_months
-        end_day = {
-            1: 31, 2: 28, 3: 31, 4: 30, 5: 31, 6: 30,
-            7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31,
-        }[m_end]
+        end_day = calendar.monthrange(int(year), int(m_end))[1]  # leap-year aware
         start_year = year - 1 if m_start > m_end else year
         return f"{start_year:04d}-{m_start:02d}-01/{year:04d}-{m_end:02d}-{end_day:02d}"
+
+    def sar_mosaic_year(
+        self,
+        available_years: tuple[int, ...] = ALOS_PALSAR_MOSAIC_YEARS,
+    ) -> int:
+        """Return the ALOS-2 PALSAR-2 mosaic year to use for this study area.
+
+        Picks the latest annual mosaic that does **not** post-date
+        ``baseline_year``. SAR backscatter is used both as an ML target and as
+        a *pre-disturbance* predictor of baseline-to-recent disturbance, so a
+        SAR epoch acquired after the baseline (e.g., a 2021 mosaic for a 2019
+        baseline that brackets a 2020 wildfire) would leak the outcome into the
+        predictors. Falls back to the earliest available year (with the
+        alignment flagged by the loader) only when the baseline predates every
+        available mosaic.
+        """
+        years = sorted(int(y) for y in available_years)
+        not_after = [y for y in years if y <= int(self.baseline_year)]
+        return not_after[-1] if not_after else years[0]
 
     @classmethod
     def from_bbox(
@@ -299,9 +339,26 @@ class StudyAreaConfig:
         )
 
     @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StudyAreaConfig:
+        """Build a config from a mapping, ignoring derived keys (e.g., ``utm_epsg``).
+
+        Accepts both :meth:`to_yaml` payloads and the richer :meth:`to_dict`
+        provenance payloads written into ``audit_summary.json``.
+        """
+        allowed = {f.name for f in fields(cls)}
+        unknown = sorted(set(data) - allowed - _DERIVED_CONFIG_KEYS)
+        if unknown:
+            warnings.warn(
+                f"Ignoring unknown StudyAreaConfig keys: {unknown}", UserWarning, stacklevel=2
+            )
+        return cls(**{k: v for k, v in data.items() if k in allowed})
+
+    @classmethod
     def from_yaml(cls, path: str | Path) -> StudyAreaConfig:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        return cls(**data)
+        if not isinstance(data, dict):
+            raise TypeError(f"{path} does not contain a StudyAreaConfig mapping.")
+        return cls.from_dict(data)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -323,6 +380,12 @@ class StudyAreaConfig:
         payload["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
         out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
         return out
+
+
+# Keys produced by StudyAreaConfig.to_dict() that are derived, not constructor arguments
+_DERIVED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"effective_excluded_classes", "utm_epsg", "approx_area_km2", "approx_area_ha"}
+)
 
 
 def list_presets(presets_path: str | Path | None = None) -> list[str]:

@@ -31,11 +31,13 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.spatial import cKDTree
 
 from dfi.config import StudyAreaConfig
+from dfi.footprint import extract_layer3_cost_tag
 from dfi.optimize import (
     OBJECTIVE_COLS,
     ResourceConstraints,
     solve_weighted_milp_scenario,
 )
+from dfi.utils import milp_solution_status, write_json
 
 
 @dataclass(frozen=True)
@@ -659,9 +661,9 @@ def _solve_milp_binary(
         constraints=[LinearConstraint(np.vstack(a_rows), lb=np.array(lb), ub=np.array(ub))],
         options={"mip_rel_gap": 0.005, "time_limit": time_limit},
     )
-    if res.x is None or res.status not in (0, 1):
+    status = milp_solution_status(res)
+    if status is None:
         return np.zeros(n, dtype=bool), f"infeasible_status_{res.status}"
-    status = "optimal" if res.status == 0 else "time_limit_feasible"
     return np.round(res.x).astype(bool), status
 
 
@@ -759,9 +761,9 @@ def _solve_participatory_minimax(
         return np.vstack(a_rows), np.array(lbs), np.array(ubs)
 
     for inc_eq, inc_zone, label_tag in [
-        (True, True, "optimal"),
-        (True, False, "optimal_relaxed_zone_cap"),
-        (False, False, "optimal_relaxed_equity"),
+        (True, True, ""),
+        (True, False, "_relaxed_zone_cap"),
+        (False, False, "_relaxed_equity"),
     ]:
         a_mat, lb_arr, ub_arr = _build_rows(inc_eq, inc_zone)
         res = milp(
@@ -771,8 +773,9 @@ def _solve_participatory_minimax(
             constraints=[LinearConstraint(a_mat, lb=lb_arr, ub=ub_arr)],
             options={"mip_rel_gap": 0.005, "time_limit": 8.0},
         )
-        if res.x is not None and res.status in (0, 1):
-            return np.round(res.x[:n]).astype(bool), label_tag
+        status = milp_solution_status(res)
+        if status is not None:
+            return np.round(res.x[:n]).astype(bool), f"{status}{label_tag}"
 
     return np.zeros(n, dtype=bool), "infeasible"
 
@@ -1491,11 +1494,7 @@ def run_governance_suite(
             for k, v in enriched["regime_consensus_count"].value_counts().sort_index().items()
         },
         "sovereignty_analysis": sovereignty_meta,
-        "layer3_ai_cost_tag": (
-            layer3_ai_summary.get("recommended_model", "LightGBM")
-            if isinstance(layer3_ai_summary, dict)
-            else "LightGBM"
-        ),
+        "layer3_ai_cost_tag": extract_layer3_cost_tag(layer3_ai_summary),
     }
 
     return {
@@ -1547,8 +1546,7 @@ def save_governance_artifacts(
     suite_out["enriched_candidates"].to_parquet(p_geo)
     paths["allocations_parquet"] = p_geo
 
-    p_json = out / "governance_simulation_summary.json"
-    p_json.write_text(json.dumps(suite_out["summary"], indent=2), encoding="utf-8")
+    p_json = write_json(out / "governance_simulation_summary.json", suite_out["summary"])
     paths["summary_json"] = p_json
 
     return paths

@@ -4,7 +4,7 @@ Thank you for contributing to an open, ecologically grounded, and democratically
 
 ## Adding a New Forest Study Area Preset
 
-1. Edit `configs/study_areas.yaml` and add a new entry under `presets:` with a WGS84 bounding box (`[west, south, east, north]`, ideally 15–25 km across).
+1. Edit `src/dfi/presets/study_areas.yaml` (or a private copy referenced by the `DFI_PRESETS_PATH` environment variable) and add a new entry under `presets:` with a WGS84 bounding box (`[west, south, east, north]`, ideally 15–25 km across).
 2. Always include:
    - `hemisphere` and `growing_season_months` appropriate to your biome.
    - `protect_native_grasslands` and `allow_cropland_restoration` reflecting local ecological reality (never default to afforesting native prairies, savannas, alvars, peatlands, or wetlands).

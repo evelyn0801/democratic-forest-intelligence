@@ -16,8 +16,9 @@ rather than false single-point precision.
 from __future__ import annotations
 
 import itertools
-import json
+import math
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -29,6 +30,7 @@ import pandas as pd
 import psutil
 
 from dfi.config import COMPUTE_REGIONS
+from dfi.utils import write_json
 
 
 @dataclass(frozen=True)
@@ -99,46 +101,92 @@ def _read_gpu_power_watts() -> float | None:
         import pynvml  # type: ignore[import-not-found]
 
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        mw = pynvml.nvmlDeviceGetPowerUsage(handle)
-        pynvml.nvmlShutdown()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            mw = pynvml.nvmlDeviceGetPowerUsage(handle)
+        finally:
+            pynvml.nvmlShutdown()
         return float(mw) / 1000.0
     except Exception:  # noqa: BLE001
         return None
+
+
+class _TelemetrySampler(threading.Thread):
+    """Background sampler capturing *true* peak RSS and time-averaged GPU power.
+
+    Before/after snapshots miss transient memory peaks during model fitting and
+    reduce GPU metering to two instantaneous readings. This daemon thread polls
+    every ``interval_sec`` until stopped.
+    """
+
+    def __init__(self, proc: psutil.Process, interval_sec: float = 0.05) -> None:
+        super().__init__(daemon=True)
+        self._proc = proc
+        self._interval = max(0.01, float(interval_sec))
+        self._stop_event = threading.Event()
+        self.peak_rss_bytes = 0
+        self.gpu_samples: list[float] = []
+        self._gpu_available = _read_gpu_power_watts() is not None
+
+    def _sample(self) -> None:
+        try:
+            self.peak_rss_bytes = max(self.peak_rss_bytes, int(self._proc.memory_info().rss))
+        except (psutil.Error, OSError):
+            pass
+        if self._gpu_available:
+            w = _read_gpu_power_watts()
+            if w is not None:
+                self.gpu_samples.append(w)
+
+    def run(self) -> None:
+        while not self._stop_event.is_set():
+            self._sample()
+            self._stop_event.wait(self._interval)
+        self._sample()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.join(timeout=2.0)
 
 
 def profile_callable(
     label: str,
     fn: Callable[..., Any],
     *args: Any,
+    sample_interval_sec: float = 0.05,
     **kwargs: Any,
 ) -> tuple[Any, RunTelemetry]:
-    """Execute ``fn(*args, **kwargs)`` while measuring wall time, CPU time, RAM, and GPU W."""
+    """Execute ``fn(*args, **kwargs)`` while measuring wall time, CPU time, RAM, and GPU W.
+
+    A background thread samples resident memory (true peak RSS during the run)
+    and, when ``pynvml`` is available, GPU board power so ``gpu_watts_direct``
+    is a time average rather than two instantaneous readings.
+    """
     proc = psutil.Process(os.getpid())
     n_cores = max(1, os.cpu_count() or 1)
 
+    sampler = _TelemetrySampler(proc, interval_sec=sample_interval_sec)
     cpu_before = proc.cpu_times()
-    rss_before_gb = proc.memory_info().rss / (1024.0**3)
-    gpu_w_start = _read_gpu_power_watts()
+    sampler.start()
 
     t0 = time.perf_counter()
-    result = fn(*args, **kwargs)
-    wall_sec = max(time.perf_counter() - t0, 1e-6)
-
+    try:
+        result = fn(*args, **kwargs)
+    finally:
+        wall_sec = max(time.perf_counter() - t0, 1e-6)
+        sampler.stop()
     cpu_after = proc.cpu_times()
-    rss_after_gb = proc.memory_info().rss / (1024.0**3)
-    gpu_w_end = _read_gpu_power_watts()
 
     cpu_sec = max(
         0.0,
         (cpu_after.user - cpu_before.user) + (cpu_after.system - cpu_before.system),
     )
     active_frac = float(np.clip(cpu_sec / (wall_sec * n_cores), 0.05, 1.0))
-    peak_rss_gb = max(rss_before_gb, rss_after_gb)
+    peak_rss_gb = max(sampler.peak_rss_bytes, int(proc.memory_info().rss)) / (1024.0**3)
 
-    if gpu_w_start is not None and gpu_w_end is not None:
-        gpu_w = 0.5 * (gpu_w_start + gpu_w_end)
-        method = "nvml_gpu_direct_plus_cpu_tdp_model"
+    if sampler.gpu_samples:
+        gpu_w: float | None = float(np.mean(sampler.gpu_samples))
+        method = "nvml_gpu_sampled_plus_cpu_tdp_model"
     else:
         gpu_w = None
         method = "cpu_utilization_tdp_model"
@@ -314,31 +362,32 @@ def compute_pareto_efficiency_table(
     rows: list[dict[str, Any]] = []
     for rec in df.to_dict(orient="records"):
         m_name = str(rec["model"])
-        train_sec = float(rec.get("total_train_sec", 0.0))
-        infer_sec = float(rec.get("total_infer_sec", 0.0))
-        oof_r2 = float(rec["oof_r2"])
-        oof_rmse = float(rec["oof_rmse"])
+        train_sec = _as_float(rec.get("total_train_sec"), 0.0)
+        infer_sec = _as_float(rec.get("total_infer_sec"), 0.0)
+        oof_r2 = _as_float(rec.get("oof_r2"), float("nan"))
+        oof_rmse = _as_float(rec.get("oof_rmse"), float("nan"))
         tune_mult = float(default_tune.get(m_name, 5.0))
-        is_gpu = str(rec.get("device", "cpu")).startswith("cuda")
+        is_gpu = str(rec.get("device", "cpu")).startswith(("cuda", "mps"))
+        hw_kwargs: dict[str, Any] = {
+            "compute_region": compute_region,
+            "hardware": hw,
+            "active_cpu_fraction": 0.35 if m_name in {"DummyBaseline", "RidgeLinear"} else 0.75,
+            "active_gpu_fraction": 0.75 if is_gpu else 0.0,
+            "ram_gb": 2.5 if "CNN" in m_name else 1.2,
+        }
 
-        # Estimate single full-CV run footprint (1x) and research-lifecycle footprint (with tuning)
+        # Single full-CV run footprint (1x) ...
         fp_1x = estimate_resource_footprint(
-            wall_sec=train_sec + infer_sec,
-            compute_region=compute_region,
-            hardware=hw,
-            active_cpu_fraction=0.35 if m_name in {"DummyBaseline", "RidgeLinear"} else 0.75,
-            active_gpu_fraction=0.75 if is_gpu else 0.0,
-            ram_gb=2.5 if "CNN" in m_name else 1.2,
-            lifecycle_multiplier=1.0,
+            wall_sec=train_sec + infer_sec, lifecycle_multiplier=1.0, **hw_kwargs
         )
-        fp_life = estimate_resource_footprint(
-            wall_sec=train_sec,
-            compute_region=compute_region,
-            hardware=hw,
-            active_cpu_fraction=0.35 if m_name in {"DummyBaseline", "RidgeLinear"} else 0.75,
-            active_gpu_fraction=0.75 if is_gpu else 0.0,
-            ram_gb=2.5 if "CNN" in m_name else 1.2,
-            lifecycle_multiplier=tune_mult,
+        # ... and research-lifecycle footprint: training repeated across hyperparameter
+        # tuning runs (tune_mult) + one landscape inference pass. All three lifecycle
+        # quantities (energy, carbon, water) use the same consistent decomposition.
+        fp_life_train = estimate_resource_footprint(
+            wall_sec=train_sec, lifecycle_multiplier=tune_mult, **hw_kwargs
+        )
+        fp_life_infer = estimate_resource_footprint(
+            wall_sec=infer_sec, lifecycle_multiplier=1.0, **hw_kwargs
         )
 
         delta_r2 = max(0.0, oof_r2 - base_r2)
@@ -371,9 +420,12 @@ def compute_pareto_efficiency_table(
                 "water_ml_mid": fp_1x["water_ml_mid"],
                 "water_ml_high": fp_1x["water_ml_high"],
                 "tuning_multiplier": tune_mult,
-                "lifecycle_energy_wh_mid": fp_life["energy_wh_mid"] + fp_1x["energy_wh_mid"] * (infer_sec / max(train_sec + infer_sec, 1e-9)),
-                "lifecycle_carbon_g_mid": fp_life["total_carbon_g_mid"],
-                "lifecycle_water_ml_mid": fp_life["water_ml_mid"],
+                "lifecycle_energy_wh_mid": fp_life_train["energy_wh_mid"]
+                + fp_life_infer["energy_wh_mid"],
+                "lifecycle_carbon_g_mid": fp_life_train["total_carbon_g_mid"]
+                + fp_life_infer["total_carbon_g_mid"],
+                "lifecycle_water_ml_mid": fp_life_train["water_ml_mid"]
+                + fp_life_infer["water_ml_mid"],
                 "eie_skill_per_wh": delta_skill_rmse / e_wh,
                 "eie_skill_per_g_co2e": delta_skill_rmse / c_g,
                 "eie_skill_per_ml_water": delta_skill_rmse / w_ml,
@@ -383,12 +435,14 @@ def compute_pareto_efficiency_table(
     out = pd.DataFrame(rows)
 
     # Exact 2D Pareto frontier: maximize oof_r2, minimize energy_wh_mid
-    is_pareto = np.ones(len(out), dtype=bool)
-    r2s = out["oof_r2"].to_numpy()
-    energies = out["energy_wh_mid"].to_numpy()
+    r2s = out["oof_r2"].to_numpy(dtype=np.float64)
+    energies = out["energy_wh_mid"].to_numpy(dtype=np.float64)
+    is_pareto = np.isfinite(r2s) & np.isfinite(energies)
     for i in range(len(out)):
+        if not is_pareto[i]:
+            continue
         for j in range(len(out)):
-            if i == j:
+            if i == j or not (np.isfinite(r2s[j]) and np.isfinite(energies[j])):
                 continue
             if (r2s[j] >= r2s[i] and energies[j] <= energies[i]) and (
                 r2s[j] > r2s[i] or energies[j] < energies[i]
@@ -408,6 +462,15 @@ def compute_pareto_efficiency_table(
             out.loc[cur_i, "marginal_wh_per_1pct_r2"] = d_wh / d_r2_pts
 
     return out
+
+
+def _as_float(value: Any, default: float) -> float:
+    """Convert JSON/pandas values (None, NaN, numpy scalars) to float with a fallback."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return out if math.isfinite(out) else float(default)
 
 
 def compare_compute_regions(
@@ -538,7 +601,7 @@ def save_footprint_artifacts(
     audit_df.to_csv(table_path, index=False)
     regional_df.to_csv(regional_path, index=False)
     scale_df.to_csv(scale_path, index=False)
-    summary_path.write_text(json.dumps(summary_payload, indent=2, default=str), encoding="utf-8")
+    write_json(summary_path, summary_payload)
 
     return {
         "footprint_table": table_path,
@@ -551,3 +614,54 @@ def save_footprint_artifacts(
 def hardware_profile_to_dict(hw: HardwarePowerProfile) -> dict[str, Any]:
     """Serialize a hardware power profile for provenance JSON exports."""
     return asdict(hw)
+
+
+def extract_layer3_cost_tag(layer3_summary: dict[str, Any] | None) -> dict[str, Any]:
+    """Read the Layer 3 computational cost tag from a ``sustainable_ai_audit.json`` payload.
+
+    This is the single contract used by Layers 5-6 (governance simulator and the
+    Democratic Forest Futures prototype) to attach the *computational cost of the
+    predictions* to every scenario. It understands the schema written by
+    Notebook 04 (``recommended_default_model`` + ``model_cost_tags``) as well as
+    the legacy ``recommended_model`` / ``model_table`` keys.
+
+    Returns a dict with ``model``, ``energy_wh``, ``carbon_g``, ``water_ml``,
+    ``oof_r2``, the energy of the most expensive (deep) model for context
+    (``max_model_energy_wh`` / ``max_model_name``), and ``source`` describing
+    whether values were measured upstream or are documented fallbacks.
+    """
+    summary = layer3_summary if isinstance(layer3_summary, dict) else {}
+    tags: dict[str, dict[str, Any]] = {}
+    raw_tags = summary.get("model_cost_tags")
+    if isinstance(raw_tags, dict):
+        tags = {str(k): dict(v) for k, v in raw_tags.items() if isinstance(v, dict)}
+    for row in summary.get("model_table", []) or []:
+        if isinstance(row, dict) and row.get("model"):
+            entry = tags.setdefault(str(row["model"]), {})
+            if "energy_wh_mid" not in entry and "total_energy_wh" in row:
+                entry["energy_wh_mid"] = row["total_energy_wh"]
+            for key, val in row.items():
+                entry.setdefault(key, val)
+
+    model = summary.get("recommended_default_model") or summary.get("recommended_model")
+    if not model and tags:
+        # Prefer the most skillful Pareto-efficient model when no explicit recommendation exists
+        eff = {k: v for k, v in tags.items() if v.get("is_pareto_efficient")} or tags
+        model = max(eff, key=lambda k: _as_float(eff[k].get("oof_r2"), -1e9))
+
+    tag = tags.get(str(model), {}) if model else {}
+    measured = bool(tag)
+    energies = {k: _as_float(v.get("energy_wh_mid"), float("nan")) for k, v in tags.items()}
+    energies = {k: v for k, v in energies.items() if math.isfinite(v)}
+    max_name = max(energies, key=energies.get) if energies else "PyTorchPatchCNN"
+
+    return {
+        "model": str(model) if model else "LightGBM",
+        "energy_wh": _as_float(tag.get("energy_wh_mid"), 0.036),
+        "carbon_g": _as_float(tag.get("total_carbon_g_mid"), float("nan")),
+        "water_ml": _as_float(tag.get("water_ml_mid"), float("nan")),
+        "oof_r2": _as_float(tag.get("oof_r2"), float("nan")),
+        "max_model_name": max_name,
+        "max_model_energy_wh": energies.get(max_name, 2.75),
+        "source": "layer3_audit" if measured else "documented_fallback_defaults",
+    }

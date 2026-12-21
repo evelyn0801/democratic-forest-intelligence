@@ -16,8 +16,8 @@ score:
 
 from __future__ import annotations
 
-import json
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,8 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 from scipy.optimize import Bounds, LinearConstraint, milp
+
+from dfi.utils import milp_solution_status, write_json
 
 OBJECTIVE_COLS: dict[str, str] = {
     "carbon": "b_carbon_tco2e",
@@ -207,9 +209,24 @@ def build_candidate_optimization_table(
     cands["b_biodiversity_ha_eq"] = np.round(area_ha * bio_quality, 4)
 
     # 3. B_connectivity (exact Phase 1 graph-theoretic marginal delta_PC %)
-    conn_col_use = connectivity_col if connectivity_col in cands.columns else "delta_pc_rel_pct"
+    if connectivity_col in cands.columns:
+        conn_col_use = connectivity_col
+    elif "delta_pc_rel_pct" in cands.columns:
+        warnings.warn(
+            f"Connectivity column {connectivity_col!r} not found; falling back to "
+            "'delta_pc_rel_pct' (primary dispersal guild). Re-run Notebook 01's guild "
+            "sensitivity cell to optimize for a specific wildlife guild.",
+            UserWarning,
+            stacklevel=2,
+        )
+        conn_col_use = "delta_pc_rel_pct"
+    else:
+        raise KeyError(
+            f"No connectivity column found (requested {connectivity_col!r}); run Phase 1 first."
+        )
     conn_vals = np.maximum(0.0, cands[conn_col_use].fillna(0.0).to_numpy(dtype=np.float64))
     cands["b_connectivity_dpc"] = np.round(conn_vals, 6)
+    cands.attrs["connectivity_source_col"] = conn_col_use
 
     # 4. B_resilience (hydrologic/riparian buffering + disturbance repair + native seed resilience)
     dist_w = cands["dist_to_waterway_m"].fillna(1500.0).to_numpy(dtype=np.float64)
@@ -331,12 +348,13 @@ def solve_weighted_milp_scenario(
     )
     solve_sec = time.perf_counter() - t0
 
-    if res.x is None or (not res.success and res.status not in (0, 1)):
+    status = milp_solution_status(res)
+    if status is None:
         return _summarize_solution(
             scenario_id, label, f"infeasible ({res.message})", np.zeros(n, dtype=bool), cands, solve_sec
         )
     x_bin = np.rint(res.x).astype(bool)
-    return _summarize_solution(scenario_id, label, "optimal", x_bin, cands, solve_sec)
+    return _summarize_solution(scenario_id, label, status, x_bin, cands, solve_sec)
 
 
 def solve_minimax_balanced_scenario(
@@ -405,12 +423,13 @@ def solve_minimax_balanced_scenario(
     )
     solve_sec = time.perf_counter() - t0
 
-    if res.x is None or (not res.success and res.status not in (0, 1)):
+    status = milp_solution_status(res)
+    if status is None:
         return _summarize_solution(
             scenario_id, label, f"infeasible ({res.message})", np.zeros(n, dtype=bool), cands, solve_sec
         )
     x_bin = np.rint(res.x[:n]).astype(bool)
-    return _summarize_solution(scenario_id, label, "optimal", x_bin, cands, solve_sec)
+    return _summarize_solution(scenario_id, label, status, x_bin, cands, solve_sec)
 
 
 def run_scenarios_a_through_e(
@@ -540,7 +559,7 @@ def compute_epsilon_constraint_frontier(
             scenario_id=f"eps_{idx}",
             extra_lower_bounds={secondary_obj: float(eps)},
         )
-        if sol.status != "optimal":
+        if sol.status not in {"optimal", "time_limit_feasible"}:
             continue
         rows.append(
             {
@@ -558,6 +577,7 @@ def compute_epsilon_constraint_frontier(
                 "cost": sol.total_cost,
                 "labor_days": sol.total_labor_days,
                 "n_units": sol.n_units_selected,
+                "solver_status": sol.status,
             }
         )
     return pd.DataFrame(rows)
@@ -643,7 +663,10 @@ def compute_nsga2_4obj_frontier(
         pop_size=pop_size,
         sampling=init_pop,
         crossover=UniformCrossover(prob=0.8),
-        mutation=BitflipMutation(prob=min(2.0 / max(n, 1), 0.05)),
+        # prob = probability an offspring is mutated at all; prob_var = per-bit flip
+        # probability (~2 expected flips per portfolio). Passing the per-bit rate as
+        # ``prob`` would leave >99% of offspring unmutated on 800-variable problems.
+        mutation=BitflipMutation(prob=1.0, prob_var=min(2.0 / max(n, 1), 0.05)),
         eliminate_duplicates=True,
     )
     res = minimize(_ForestRestorationProblem(), algo, ("n_gen", n_gen), seed=seed, verbose=False)
@@ -725,6 +748,69 @@ def evaluate_uncertainty_robustness(
     )
 
 
+FEEDBACK_SCHEMA = "dfi.stakeholder_feedback/v1"
+
+
+def apply_stakeholder_feedback(
+    cands: gpd.GeoDataFrame,
+    feedback: dict[str, Any],
+    base_constraints: ResourceConstraints | None = None,
+) -> tuple[gpd.GeoDataFrame, ResourceConstraints, dict[str, float], dict[str, Any]]:
+    """Close the democratic feedback loop: turn a deliberated proposal into new constraints.
+
+    ``feedback`` is the JSON record exported by
+    :meth:`dfi.prototype.DeliberationSession.export_feedback_constraints`
+    (``stakeholder_feedback.json``). Stakeholder choices become *constraints and
+    inputs* for the next optimization pass, never an automated decision:
+
+    - units excluded upstream during deliberation (FPIC/sovereignty, grassland
+      precaution) are removed from the candidate set;
+    - the deliberated resource caps replace the defaults;
+    - risk-averse ("CQR lower bound") carbon replaces median carbon if chosen;
+    - the deliberated objective weights are returned for scenario re-solving.
+
+    Returns ``(filtered_candidates, constraints, weights, provenance)``.
+    """
+    if not isinstance(feedback, dict) or feedback.get("schema") != FEEDBACK_SCHEMA:
+        raise ValueError(f"Unsupported stakeholder feedback payload (expected {FEEDBACK_SCHEMA}).")
+    base = base_constraints or ResourceConstraints()
+    caps = feedback.get("resource_constraints", {}) or {}
+    constraints = ResourceConstraints(
+        max_budget=float(caps.get("max_budget", base.max_budget)),
+        max_area_ha=float(caps.get("max_area_ha", base.max_area_ha)),
+        max_labor_days=float(caps.get("max_labor_days", base.max_labor_days)),
+        min_units=base.min_units,
+        max_units=base.max_units,
+    )
+
+    excluded = {int(u) for u in feedback.get("excluded_unit_ids", []) or []}
+    keep = ~cands["unit_id"].astype(int).isin(excluded)
+    out = cands.loc[keep].reset_index(drop=True).copy()
+    if len(out) == 0:
+        raise ValueError("Stakeholder feedback excludes every candidate unit.")
+
+    carbon_mode = str(feedback.get("carbon_mode", "median"))
+    if carbon_mode == "cqr_lower_bound" and "b_carbon_tco2e_low" in out.columns:
+        out["b_carbon_tco2e_median_original"] = out["b_carbon_tco2e"]
+        out["b_carbon_tco2e"] = out["b_carbon_tco2e_low"]
+
+    raw_w = feedback.get("objective_weights", {}) or {}
+    weights = {k: max(0.0, float(raw_w.get(k, 0.25))) for k in OBJECTIVE_COLS}
+    total = sum(weights.values())
+    weights = {k: (v / total if total > 0 else 0.25) for k, v in weights.items()}
+
+    provenance = {
+        "schema": FEEDBACK_SCHEMA,
+        "proposal_name": feedback.get("proposal_name"),
+        "regime_id": feedback.get("regime_id"),
+        "n_units_excluded_by_feedback": int((~keep).sum()),
+        "carbon_mode": carbon_mode,
+        "objective_weights": weights,
+        "constraints": asdict(constraints),
+    }
+    return out, constraints, weights, provenance
+
+
 def save_optimization_artifacts(
     study_id: str,
     cands_enriched: gpd.GeoDataFrame,
@@ -760,7 +846,7 @@ def save_optimization_artifacts(
         masks=nsga2_masks.astype(np.uint8),
     )
     payload = {"constraints": asdict(constraints), **summary_payload}
-    summary_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    write_json(summary_path, payload)
 
     return {
         "candidates": cands_path,

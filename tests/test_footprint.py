@@ -100,3 +100,63 @@ def test_regional_comparison_and_scale_projection() -> None:
     cnn_scales = scale_df[scale_df["model"] == "PyTorchPatchCNN"].sort_values("area_ha")
     assert (np.diff(cnn_scales["annual_energy_kwh"].to_numpy()) > 0).all()
     assert (np.diff(cnn_scales["annual_water_liters"].to_numpy()) > 0).all()
+
+
+def test_layer3_cost_tag_contract_reads_notebook04_and_legacy_schemas() -> None:
+    from dfi.footprint import extract_layer3_cost_tag
+
+    nb04 = {
+        "recommended_default_model": "RidgeLinear",
+        "model_cost_tags": {
+            "RidgeLinear": {"oof_r2": 0.41, "energy_wh_mid": 0.0012, "water_ml_mid": 0.002},
+            "PyTorchPatchCNN": {"oof_r2": 0.44, "energy_wh_mid": 3.2},
+        },
+    }
+    tag = extract_layer3_cost_tag(nb04)
+    assert tag["model"] == "RidgeLinear"
+    assert tag["energy_wh"] == 0.0012
+    assert tag["max_model_name"] == "PyTorchPatchCNN" and tag["max_model_energy_wh"] == 3.2
+    assert tag["source"] == "layer3_audit"
+
+    legacy = {
+        "recommended_model": "LightGBM",
+        "model_table": [
+            {"model": "LightGBM", "total_energy_wh": 0.05},
+            {"model": "PyTorchPatchCNN", "total_energy_wh": 2.0},
+        ],
+    }
+    assert extract_layer3_cost_tag(legacy)["energy_wh"] == 0.05
+    assert extract_layer3_cost_tag({})["source"] == "documented_fallback_defaults"
+    assert extract_layer3_cost_tag(None)["model"] == "LightGBM"
+
+
+def test_lifecycle_accounting_is_consistent_and_nan_safe() -> None:
+    lb = _sample_leaderboard()
+    broken = pd.DataFrame(
+        [{"model": "BrokenRun", "oof_r2": None, "oof_rmse": None, "total_train_sec": None}]
+    )
+    audit = compute_pareto_efficiency_table(pd.concat([lb, broken], ignore_index=True))
+    for one_x, life in [
+        ("energy_wh_mid", "lifecycle_energy_wh_mid"),
+        ("total_carbon_g_mid", "lifecycle_carbon_g_mid"),
+        ("water_ml_mid", "lifecycle_water_ml_mid"),
+    ]:
+        assert (audit[life] >= audit[one_x] - 1e-12).all(), life
+    assert not bool(audit.set_index("model").loc["BrokenRun", "is_pareto_efficient"])
+
+
+def test_profile_callable_captures_transient_peak_memory() -> None:
+    import os
+    import time
+
+    import psutil
+
+    base_gb = psutil.Process(os.getpid()).memory_info().rss / 1024**3
+
+    def _alloc() -> float:
+        arr = np.ones((4000, 4000))  # ~128 MB, freed before the function returns
+        time.sleep(0.2)
+        return float(arr.sum())
+
+    _, tel = profile_callable("transient_alloc", _alloc)
+    assert tel.peak_rss_gb > base_gb + 0.08

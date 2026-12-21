@@ -12,6 +12,7 @@ constraints, and governance choices.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -327,6 +328,28 @@ def main() -> None:
                 width="stretch",
             )
 
+            st.markdown("#### Close the Loop: Send a Proposal Back to the Optimizer")
+            st.caption(
+                "A proposal the group chooses to carry forward becomes *new constraints* "
+                "(resource caps, upstream exclusions, risk posture, objective weights) for "
+                "Notebook 05 — not an automated decision. Re-run Notebook 05 with "
+                "`APPLY_STAKEHOLDER_FEEDBACK = True` after saving."
+            )
+            fb_names = [p.prefs.proposal_name for p in session.proposals]
+            fb_choice = st.selectbox("Proposal to carry forward", fb_names, index=len(fb_names) - 1)
+            fb_payload = session.export_feedback_constraints(fb_choice)
+            f1, f2 = st.columns(2)
+            f1.download_button(
+                "Download Feedback Constraints (.json)",
+                data=json.dumps(fb_payload, indent=2),
+                file_name=f"{bundle.cfg.id}_stakeholder_feedback.json",
+                mime="application/json",
+                width="stretch",
+            )
+            if f2.button("Save to Study Folder for Notebook 05", width="stretch"):
+                saved = session.save_feedback_constraints(fb_choice)
+                st.success(f"Saved {saved.name} to {saved.parent}")
+
     with tab4:
         st.markdown("### Layer 3 — Live Session AI & Optimization Compute Ledger")
         l_cols = st.columns(4)
@@ -337,6 +360,14 @@ def main() -> None:
             "Cumulative Water / CO₂e",
             f"{session.ledger.cumulative_water_ml:.3f} mL",
             f"{session.ledger.cumulative_carbon_mg:.3f} mg CO₂e ({compute_region})",
+        )
+        st.caption(
+            "Upstream model cost tag source: "
+            + (
+                "measured in the Phase 4 Sustainable AI audit"
+                if session.ledger.upstream_cost_source == "layer3_audit"
+                else "documented fallback defaults (run Notebook 04 to measure this study area)"
+            )
         )
         if session.ledger.history:
             st.dataframe(pd.DataFrame(session.ledger.history).tail(15), hide_index=True, width="stretch")

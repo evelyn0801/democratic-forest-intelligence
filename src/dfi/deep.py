@@ -12,7 +12,6 @@ auditing) and Spatially Conformalized MC Dropout uncertainty intervals.
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from dfi.ecology import compute_morans_i
 from dfi.models import make_cv_splits
+from dfi.utils import write_json
 
 # Strictly non-SAR optical + terrain patch channels (zero target leakage)
 PATCH_OPTICAL_BANDS: tuple[str, ...] = ("B02", "B03", "B04", "B08", "B11", "B12", "ndvi", "ndmi", "nbr")
@@ -547,7 +547,9 @@ def evaluate_torch_model_cv(
 
     # Standard training FLOPs accounting: ~3x forward FLOPs per sample (1 fwd + 2 bwd)
     total_train_gflops = (3.0 * fwd_flops * total_train_samples_seen) / 1e9
-    infer_gflops = (fwd_flops * len(df) * max(1, mc_passes)) / 1e9
+    # One deterministic pass + (optional) MC Dropout passes over every landscape unit
+    n_infer_passes = 1 + (mc_passes if mc_passes > 1 else 0)
+    infer_gflops = (fwd_flops * len(df) * n_infer_passes) / 1e9
 
     metrics = {
         "cv_scheme": scheme,
@@ -559,6 +561,7 @@ def evaluate_torch_model_cv(
         "landscape_infer_gflops": round(infer_gflops, 4),
         "epochs": epochs,
         "mc_passes": mc_passes,
+        "n_inference_passes": n_infer_passes,
         "oof_r2": round(oof_r2, 4),
         "fold_r2_mean": round(float(np.mean(fold_r2s)), 4),
         "fold_r2_std": round(float(np.std(fold_r2s)), 4),
@@ -586,5 +589,5 @@ def save_deep_ml_artifacts(
     bench_path = out_dir / "ml_deep_benchmark.json"
 
     predictions_gdf.to_parquet(pred_path)
-    bench_path.write_text(json.dumps(benchmark_payload, indent=2), encoding="utf-8")
+    write_json(bench_path, benchmark_payload)
     return {"predictions": pred_path, "benchmark": bench_path}

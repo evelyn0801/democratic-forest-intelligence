@@ -1,13 +1,48 @@
 name: CI
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -e ".[ml,sustainability,optimization,prototype,dev]"
+      - run: pip install "ruff>=0.4,<1.0"
       - run: ruff check src tests app.py
+      - name: Validate notebook JSON & guardrails
+        run: python tools/check_notebooks.py notebooks
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install CPU-only PyTorch (avoids multi-GB CUDA wheels)
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install dfi with all extras
+        run: pip install -e ".[ml,sustainability,optimization,prototype,dev]"
       - run: pytest -v
+      - name: Verify the packaged presets work from a non-editable install
+        run: |
+          pip install --no-deps --force-reinstall .
+          cd /tmp && python -c "import dfi; assert 'ottawa_gatineau_corridor' in dfi.list_presets(); print(dfi.__version__)"

@@ -4,7 +4,7 @@ This document specifies the global open-data architecture powering **Democratic 
 
 ## 1. Universal Configuration Contract (`StudyAreaConfig`)
 
-Any user can adapt the full pipeline to any forest landscape on Earth by modifying a single configuration (`configs/study_areas.yaml`, a custom YAML file, or the Colab `@param` form in Notebook 00):
+Any user can adapt the full pipeline to any forest landscape on Earth by modifying a single configuration (the packaged `src/dfi/presets/study_areas.yaml`, a custom YAML file referenced by `DFI_PRESETS_PATH`, or the Colab `@param` form in Notebook 00):
 
 - **Bounding Box (`bbox`):** `[west, south, east, north]` in WGS84 (EPSG:4326). Recommended size is **15–25 km across** (~20,000–60,000 ha) for fast execution within free Google Colab RAM (12 GB). A built-in guard prevents accidental continental queries (`> 2,500 km^2`) unless `allow_large_area=True`.
 - **Automatic Metric Projection (`utm_epsg`):** Computed automatically from the bounding-box centroid (`EPSG:32601–32660` Northern Hemisphere, `EPSG:32701–32760` Southern Hemisphere) so all areas (hectares), buffers, edge distances, and graph connectivity edges are metrically exact anywhere on Earth.

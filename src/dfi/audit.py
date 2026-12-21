@@ -6,7 +6,6 @@ scientific audit before any ML model or restoration optimizer is run.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +17,7 @@ from scipy.stats import mannwhitneyu
 from shapely.geometry import Point
 
 from dfi.config import WORLDCOVER_CLASSES, StudyAreaConfig
+from dfi.utils import write_json
 
 
 def summarize_worldcover(
@@ -236,7 +236,7 @@ def save_audit_summary(
     def _clean(obj: Any) -> Any:
         if isinstance(obj, np.ndarray):
             return {"count": int(obj.size), "median": float(np.nanmedian(obj))}
-        if isinstance(obj, (np.floating, np.integer)):
+        if isinstance(obj, (np.floating, np.integer, np.bool_)):
             return obj.item()
         if isinstance(obj, dict):
             return {str(k): _clean(v) for k, v in obj.items() if not str(k).endswith("_distances_m")}
@@ -248,5 +248,5 @@ def save_audit_summary(
         "study_area": cfg.to_dict(),
         "audit": _clean(summary_payload),
     }
-    out_path.write_text(json.dumps(full_doc, indent=2), encoding="utf-8")
+    write_json(out_path, full_doc)
     return out_path

@@ -129,3 +129,35 @@ def test_epsilon_constraint_frontier_and_nsga2_and_uq_robustness() -> None:
     assert set(rob_df["robustness_tier"]).issubset(
         {"robust_no_regret", "uncertain_sensitive", "rarely_selected"}
     )
+
+
+def test_stakeholder_feedback_becomes_constraints() -> None:
+    import pytest
+
+    from dfi.optimize import FEEDBACK_SCHEMA, apply_stakeholder_feedback
+
+    cands = build_candidate_optimization_table(_synthetic_candidates_with_tradeoffs(n=40))
+    excluded = cands["unit_id"].iloc[:5].astype(int).tolist()
+    feedback = {
+        "schema": FEEDBACK_SCHEMA,
+        "proposal_name": "Watershed Coalition",
+        "objective_weights": {"carbon": 1, "biodiversity": 3, "connectivity": 3, "resilience": 1},
+        "resource_constraints": {"max_budget": 90_000.0, "max_area_ha": 30.0, "max_labor_days": 600.0},
+        "carbon_mode": "cqr_lower_bound",
+        "excluded_unit_ids": excluded,
+    }
+    out, cons, weights, prov = apply_stakeholder_feedback(cands, feedback)
+    assert len(out) == len(cands) - 5
+    assert not out["unit_id"].isin(excluded).any()
+    assert (out["b_carbon_tco2e"] == out["b_carbon_tco2e_low"]).all()
+    assert cons.max_budget == 90_000.0 and cons.max_area_ha == 30.0
+    assert abs(sum(weights.values()) - 1.0) < 1e-9 and weights["biodiversity"] == 0.375
+    assert prov["n_units_excluded_by_feedback"] == 5
+
+    solutions, _, _ = run_scenarios_a_through_e(out, cons)
+    for sol in solutions.values():
+        assert sol.total_cost <= 90_000.0 + 1e-6
+        assert not set(sol.selected_unit_ids) & set(excluded)
+
+    with pytest.raises(ValueError):
+        apply_stakeholder_feedback(cands, {"schema": "unknown"})
