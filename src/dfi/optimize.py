@@ -257,13 +257,17 @@ def build_candidate_optimization_table(
     """Compute the 4 biophysical objectives, uncertainty bounds, and costs for candidates.
 
     ``habitat_priority_col`` optionally names a planning-unit column from a
-    supplied habitat layer (species-at-risk or critical habitat, a natural-heritage
-    system, rare ecological communities), usually ``local_<key>_frac`` from
+    supplied layer of *forest-dependent* habitat (species-at-risk or critical
+    habitat of forest species, a natural-heritage woodland system, rare forest
+    communities), usually ``local_<key>_frac`` from
     ``dfi.local_layers``. Because it records where species actually are, it
     takes ``habitat_priority_share`` (default 50%) of the biodiversity objective,
     the rest coming from the habitat-quality proxy. It therefore shapes every
     scenario and governance regime, not only one. The habitat benefit is also
-    reported separately as ``b_habitat_priority_ha_eq``.
+    reported separately as ``b_habitat_priority_ha_eq``. Open-habitat species
+    (grassland birds, alvar or barrens specialists) need the opposite treatment:
+    list those layers in ``StudyAreaConfig.protected_open_habitat_layers`` so the
+    units are excluded upstream instead of prioritized for trees.
 
     ``community_priority_col`` optionally names a planning-unit column carrying
     *locally defined* ecological or cultural priorities (higher = higher

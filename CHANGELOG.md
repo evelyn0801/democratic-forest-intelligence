@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 — Open-habitat protection
+
+- **Mapped open habitats are never planted.** Some species at risk need open land: grassland
+  birds, alvar and barrens specialists, prairie remnants. Prioritizing their habitat for trees
+  would destroy it. `StudyAreaConfig.protected_open_habitat_layers` lists local polygon layers
+  of such habitat; units with at least `open_habitat_min_frac` (default 10%) coverage become the
+  new `protected_open_habitat` pathway and are excluded from restoration, like native grasslands
+  and wetlands. A configured layer that was not attached raises an error instead of silently
+  protecting nothing. Notebook 00 exposes `PROTECTED_OPEN_HABITAT_LAYERS` and
+  `OPEN_HABITAT_MIN_FRAC`; Notebook 01 records `open_habitat_frac` per unit.
+- `HABITAT_PRIORITY_COL` (Notebook 05) is documented as *forest-dependent* habitat, with open
+  habitat directed to the new exclusion.
+- Menus and map legends in `app.py` and Notebooks 06–07 mark Market and Regulated Market as
+  "(comparison)" through `regime_display_label`.
+- Notebook 05 text, Notebook 07 status line and `docs/PLAN_ALIGNMENT.md` describe Scenario G.
+
 ## 0.3.0 — Conservation-first preset
 
 Restoring biodiversity, ecosystems and natural regrowth is now the default priority.

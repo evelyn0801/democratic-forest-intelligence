@@ -144,3 +144,25 @@ def attach_local_layers(
             "columns_added": new_cols,
         }
     return gdf, meta
+
+
+def open_habitat_coverage(units_gdf: gpd.GeoDataFrame, cfg: StudyAreaConfig) -> np.ndarray:
+    """Share of each unit covered by the configured protected open-habitat layers.
+
+    Reads the ``local_<key>_frac`` columns written by :func:`attach_local_layers`
+    for every key in ``cfg.protected_open_habitat_layers`` and returns their
+    combined coverage, capped at 1 (overlapping layers may double-count, which errs
+    on the side of protection). A configured key whose column is missing raises an
+    error rather than silently protecting nothing.
+    """
+    cov = np.zeros(len(units_gdf), dtype=np.float64)
+    for key in cfg.protected_open_habitat_layers:
+        col = f"local_{_safe_name(key)}_frac"
+        if col not in units_gdf.columns:
+            raise KeyError(
+                f"Protected open-habitat layer {key!r} needs column {col!r}: add it to "
+                "optional_local_layers as a polygon layer and run attach_local_layers() first."
+            )
+        vals = pd.to_numeric(units_gdf[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        cov += np.clip(vals, 0.0, 1.0)
+    return np.clip(cov, 0.0, 1.0)

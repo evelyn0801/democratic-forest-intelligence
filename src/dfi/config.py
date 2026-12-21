@@ -180,6 +180,14 @@ class StudyAreaConfig:
         non-consented lands that must be hard-excluded from optimization.
     optional_local_layers:
         Optional mapping of local GIS overrides (e.g., municipal woodlands, FRI).
+    protected_open_habitat_layers:
+        Keys of ``optional_local_layers`` that map open habitats which must never be
+        planted with trees (alvars, barrens, prairie remnants, grassland-bird or other
+        open-habitat species-at-risk habitat). Planning units with at least
+        ``open_habitat_min_frac`` of their area in such a layer become the
+        ``protected_open_habitat`` pathway and are excluded from restoration.
+    open_habitat_min_frac:
+        Coverage share (0-1) at which a unit is protected as open habitat (default 0.10).
     allow_large_area:
         Safety guard preventing accidental continental bounding boxes in Colab RAM.
     """
@@ -205,6 +213,8 @@ class StudyAreaConfig:
     )
     sovereignty_mask_geojson: str | None = None
     optional_local_layers: dict[str, str] = field(default_factory=dict)
+    protected_open_habitat_layers: tuple[str, ...] = ()
+    open_habitat_min_frac: float = 0.10
     allow_large_area: bool = False
 
     def __post_init__(self) -> None:
@@ -240,6 +250,13 @@ class StudyAreaConfig:
             self.growing_season_months = (m0, m1)
 
         self.excluded_worldcover_classes = tuple(int(c) for c in self.excluded_worldcover_classes)
+        if isinstance(self.protected_open_habitat_layers, str):
+            self.protected_open_habitat_layers = (self.protected_open_habitat_layers,)
+        self.protected_open_habitat_layers = tuple(
+            str(k).strip() for k in (self.protected_open_habitat_layers or ()) if str(k).strip()
+        )
+        if not 0.0 < float(self.open_habitat_min_frac) <= 1.0:
+            raise ValueError(f"open_habitat_min_frac must be in (0, 1], got {self.open_habitat_min_frac}.")
 
         if self.baseline_year >= self.recent_year:
             raise ValueError(
@@ -374,6 +391,7 @@ class StudyAreaConfig:
         d["bbox"] = list(self.bbox)
         d["growing_season_months"] = list(self.growing_season_months or ())
         d["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
+        d["protected_open_habitat_layers"] = list(self.protected_open_habitat_layers)
         d["effective_excluded_classes"] = list(self.effective_excluded_classes)
         d["utm_epsg"] = self.utm_epsg
         d["approx_area_km2"] = round(self.approx_area_km2, 2)
@@ -387,6 +405,7 @@ class StudyAreaConfig:
         payload["bbox"] = list(self.bbox)
         payload["growing_season_months"] = list(self.growing_season_months or ())
         payload["excluded_worldcover_classes"] = list(self.excluded_worldcover_classes)
+        payload["protected_open_habitat_layers"] = list(self.protected_open_habitat_layers)
         out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
         return out
 

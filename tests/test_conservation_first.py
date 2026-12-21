@@ -127,3 +127,12 @@ def test_scenario_findings_describe_conservation_first_default() -> None:
     text = " ".join(scenario_findings(scen, pd.DataFrame()))
     assert "conservation-first default (G" in text and "biodiversity 88.0%" in text
     assert "habitat layer contributes half" in text
+
+
+def test_regime_display_label_marks_comparison_regimes() -> None:
+    from dfi.governance import regime_display_label
+
+    labels = {s.regime_id: regime_display_label(s) for s in DEFAULT_REGIME_SPECS}
+    assert labels["1_market_allocation"].endswith("(comparison)")
+    assert labels["2_regulated_capitalism"].endswith("(comparison)")
+    assert not labels["6_participatory_democratic"].endswith("(comparison)")
