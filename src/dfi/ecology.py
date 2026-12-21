@@ -500,7 +500,12 @@ def classify_restoration_pathways(
     gdf = units_gdf.copy()
     open_cov = open_habitat_coverage(gdf, cfg)
     gdf["open_habitat_frac"] = np.round(open_cov, 4)
-    open_protected = open_cov >= float(cfg.open_habitat_min_frac)
+    min_frac = float(cfg.open_habitat_min_frac)
+    if not 0.0 < min_frac <= 1.0:
+        # Re-checked here because notebooks may set the attribute after construction;
+        # a threshold of 0 would otherwise protect every unit, mapped or not.
+        raise ValueError(f"open_habitat_min_frac must be in (0, 1], got {min_frac}.")
+    open_protected = (open_cov > 0.0) & (open_cov >= min_frac)
     valid_twi = gdf["twi_mean"].dropna()
     if len(valid_twi) > 0 and float(valid_twi.std()) > 1e-6:
         twi_high = max(float(np.nanpercentile(valid_twi, 85)), 8.0)

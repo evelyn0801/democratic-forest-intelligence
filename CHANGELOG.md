@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 — Open-habitat threshold guard
+
+- `open_habitat_min_frac` is re-validated when pathways are classified, and in Notebook 00.
+  A notebook cell can set it after the config is built, skipping the constructor's check; at 0
+  it would have marked every unit `protected_open_habitat`, mapped or not, leaving nothing to
+  restore. Only units with some mapped open-habitat coverage can now be protected.
+
 ## 0.3.1 — Open-habitat protection
 
 - **Mapped open habitats are never planted.** Some species at risk need open land: grassland
