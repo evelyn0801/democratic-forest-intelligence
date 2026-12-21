@@ -52,6 +52,7 @@ from dfi.optimize import (
     COMMUNITY_OBJECTIVE_COL,
     FEEDBACK_SCHEMA,
     OBJECTIVE_COLS,
+    RESOURCE_COLUMNS,
     ResourceConstraints,
     append_extra_cap_rows,
 )
@@ -304,8 +305,11 @@ def landscape_resource_ranges(
     budget/labor), so the interface is meaningful whether the landscape has
     80 ha or 80,000 ha of restoration candidates.
 
-    Returns ``{"defaults": {...}, "ranges": {key: {"min", "max", "step"}}}``
-    with keys ``max_budget``, ``max_area_ha``, ``max_labor_days``.
+    Returns ``{"defaults": {...}, "ranges": {key: {"min", "max", "step"}},
+    "extra_caps": {...}, "landscape_totals": {...}, "has_community_layer": bool}``.
+    ``extra_caps`` carries any water / planting-stock limits Phase 5 used, and
+    ``landscape_totals`` the total water and seedlings needed to restore every
+    candidate (upper bounds for interface inputs).
     """
     cands = bundle.candidates
     full = ResourceConstraints.scaled_to_landscape(cands, area_share=1.0)
@@ -328,7 +332,18 @@ def landscape_resource_ranges(
         hi = max(upper, default)
         out_defaults[key] = float(np.clip(default, lo, hi))
         out_ranges[key] = {"min": lo, "max": hi, "step": step}
-    return {"defaults": out_defaults, "ranges": out_ranges}
+    totals = {
+        name: float(pd.to_numeric(cands[col], errors="coerce").fillna(0.0).sum())
+        for name, col in RESOURCE_COLUMNS.items()
+        if col in cands.columns
+    }
+    return {
+        "defaults": out_defaults,
+        "ranges": out_ranges,
+        "extra_caps": {str(k): float(v) for k, v in (saved.get("extra_caps") or {}).items()},
+        "landscape_totals": totals,
+        "has_community_layer": COMMUNITY_OBJECTIVE_COL in cands.columns,
+    }
 
 
 def create_session_ledger(bundle: StudyDataBundle) -> SessionComputeLedger:

@@ -372,3 +372,17 @@ def test_extra_caps_bind_in_closed_loop(tmp_path: Path) -> None:
     used = float(bundle.candidates.loc[prop.selected_mask_full, "unit_water_m3"].sum())
     assert used <= 150.0 + 1e-6
     assert "water_m3 <= 150" in prop.assumptions_statement
+
+
+def test_interface_carries_phase5_extra_caps_and_community_flag(tmp_path: Path) -> None:
+    from dfi.prototype import landscape_resource_ranges
+
+    sdir = _build_temp_study_dir(tmp_path)
+    (sdir / "restoration_optimizer_summary.json").write_text(
+        json.dumps({"constraints": {"max_area_ha": 40.0, "extra_caps": {"water_m3": 120.0}}}),
+        encoding="utf-8",
+    )
+    res = landscape_resource_ranges(load_study_bundle(sdir))
+    assert res["extra_caps"] == {"water_m3": 120.0}
+    assert res["landscape_totals"]["water_m3"] > 0.0
+    assert res["has_community_layer"] is False  # no community layer supplied -> no slider

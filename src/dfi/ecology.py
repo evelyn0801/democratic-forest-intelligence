@@ -1047,10 +1047,17 @@ def save_ecology_baseline(
     summary_payload: dict[str, Any],
     output_dir: str | Path,
 ) -> dict[str, Path]:
-    """Export Phase 1 planning units, forest patches, and baseline summary."""
+    """Export Phase 1 planning units, forest patches, baseline summary, and effective config.
+
+    The configuration actually used to build the grid (cell size, grassland and
+    cropland policy toggles, local layers) is written back to
+    ``study_area_config.yaml`` so Notebooks 02-07 read the same settings, even
+    when Phase 1 was run from a preset without a Phase 0 cache.
+    """
     out_dir = Path(output_dir) / cfg.id
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    config_path = cfg.to_yaml(out_dir / "study_area_config.yaml")
     units_path = out_dir / "planning_units.parquet"
     patches_path = out_dir / "forest_patches.parquet"
     summary_path = out_dir / "ecology_baseline_summary.json"
@@ -1064,11 +1071,12 @@ def save_ecology_baseline(
         "phase1_spatial_features",
         params={"config": cfg.to_dict(), "spatial_cv": summary_payload.get("spatial_cv")},
         metrics={k: summary_payload.get(k) for k in ("n_units", "n_candidate_units", "total_restorable_ha")},
-        artifacts=[units_path, summary_path],
+        artifacts=[units_path, summary_path, config_path],
     )
 
     return {
         "planning_units": units_path,
         "forest_patches": patches_path,
         "summary": summary_path,
+        "study_area_config": config_path,
     }
