@@ -54,7 +54,7 @@ Presets ship inside the package (`src/dfi/presets/study_areas.yaml`), so `pip in
 
 ### Bring Your Own Local Data
 
-Global layers make every area runnable; local layers make results decision-ready. In Notebook 00 set `LOCAL_LAYERS_JSON` (stored as `StudyAreaConfig.optional_local_layers`) to attach any vector files — e.g., Region of Waterloo managed forest tracts and environmentally sensitive policy areas, a municipal tree inventory, land-tenure layers, or priorities defined by an Indigenous Nation or community assembly (`"path.gpkg::attribute"`). Notebook 01 summarizes them per planning unit (`local_<key>_*` columns), and a community-supplied priority column adds **Scenario F — Community-Defined Priorities** in Notebook 05.
+Global layers make every area runnable; local layers make results decision-ready. In Notebook 00 set `LOCAL_LAYERS_JSON` (stored as `StudyAreaConfig.optional_local_layers`) to attach any vector files — e.g., Region of Waterloo managed forest tracts and environmentally sensitive policy areas, a municipal tree inventory, land-tenure layers, or priorities defined by an Indigenous Nation or community assembly (`"path.gpkg::attribute"`). Notebook 01 summarizes them per planning unit (`local_<key>_*` columns), and a community-supplied priority column adds **Scenario F — Community-Defined Priorities** in Notebook 05. A habitat layer (species-at-risk or critical habitat, a natural-heritage system) set as `HABITAT_PRIORITY_COL` in Notebook 05 supplies half of the biodiversity objective, so it shapes every scenario and regime; it is the single most valuable local layer for conservation.
 
 ## The 6-Layer Architecture & Notebook Roadmap
 
@@ -76,7 +76,7 @@ Every notebook follows the mandatory scientific structure:
 
 ```
 ML engine (Phases 2–3, with Layer 3 cost tags)
-   → Optimizer (Phase 5: Scenarios A–E, Pareto frontiers, CQR robustness)
+   → Optimizer (Phase 5: Scenarios A–E, G conservation-first default, Pareto frontiers, CQR robustness)
    → Governance simulator (Phase 6: six institutional hypotheses)
    → Democratic interface (Phase 7 / app.py: priorities, guardrails, deliberation)
    → stakeholder_feedback.json → back into Phase 5 as new constraints
@@ -123,6 +123,7 @@ Continuous integration runs lint, the notebook checks, the full test suite on Py
 - **No blind afforestation:** Intact wetlands, mangroves, peatlands/moss, water, and (by default) native grasslands/barrens are excluded from tree-planting candidate areas.
 - **No magical "ecological value" scores:** Predictive ML models target observable biophysical and landscape-ecological quantities under strict spatial block cross-validation.
 - **No temporal leakage:** Pre-disturbance tasks can never use post-baseline columns, and the ALOS PALSAR mosaic epoch is chosen so it never post-dates the baseline year (SAR predictors are dropped automatically if it does). See [docs/ML_METHODOLOGY_AND_LEAKAGE.md](docs/ML_METHODOLOGY_AND_LEAKAGE.md).
+- **Conservation first:** the default priority weights are biodiversity 35%, connectivity 25%, resilience 25% and carbon 15%; native grasslands, wetlands and other non-forest ecosystems are never planted; natural regeneration is preferred to planting; and the profit-driven Market regimes are labelled as comparisons, not recommendations. The toolkit decides *where* and *which restoration pathway*; species choice, local seed sources, planting design and monitoring remain with ecologists, knowledge holders and field surveys.
 - **Sovereignty & data governance:** Indigenous territories, treaties, and OCAP®/CARE principles are never reduced to optimization weights; optional sovereignty/consent masks enforce hard boundaries where required.
 
 ## License

@@ -112,9 +112,13 @@ def main() -> None:
         )
 
         st.header("3. Ecological Priorities (Layer 2)")
+        st.caption(
+            "Starts from the conservation-first default: biodiversity 35%, connectivity 25%, "
+            "resilience 25%, carbon 15%. Adjust as your group decides."
+        )
         w_disabled = strategy == "regime_default"
-        w_carbon = st.slider("Carbon Sequestration", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
-        w_bio = st.slider("Biodiversity Habitat", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
+        w_carbon = st.slider("Carbon Sequestration", 0.0, 1.0, 0.15, 0.05, disabled=w_disabled)
+        w_bio = st.slider("Biodiversity Habitat", 0.0, 1.0, 0.35, 0.05, disabled=w_disabled)
         w_conn = st.slider("Corridor Connectivity (ΔPC)", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
         w_res = st.slider("Hydrologic & Climate Resilience", 0.0, 1.0, 0.25, 0.05, disabled=w_disabled)
         res = landscape_resource_ranges(bundle)

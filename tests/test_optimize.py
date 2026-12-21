@@ -80,8 +80,8 @@ def test_scenarios_a_to_e_respect_constraints_and_expose_tradeoffs() -> None:
     constraints = ResourceConstraints(max_budget=180_000.0, max_area_ha=50.0, max_labor_days=750.0)
 
     sols, summary_df, jaccard_df = run_scenarios_a_through_e(cands, constraints)
-    assert len(summary_df) == 5
-    assert jaccard_df.shape == (5, 5)
+    assert len(summary_df) == 6  # A-E plus G (conservation-first)
+    assert jaccard_df.shape == (6, 6)
 
     for s in sols.values():
         assert s.status == "optimal"
@@ -206,7 +206,7 @@ def test_extra_resource_caps_and_community_scenario_f() -> None:
         extra_caps={"water_m3": 250.0, "seedlings": 30_000.0},
     )
     solutions, summary, jaccard = run_scenarios_a_through_e(cands, caps)
-    assert "scenario_f_community" in solutions and jaccard.shape == (6, 6)
+    assert "scenario_f_community" in solutions and jaccard.shape == (7, 7)
     assert (summary["water_m3_used"] <= 250.0 + 1e-6).all()
     assert (summary["seedlings_used"] <= 30_000.0 + 1e-6).all()
     f = solutions["scenario_f_community"]

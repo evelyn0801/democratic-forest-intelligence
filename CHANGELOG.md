@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.0 — Conservation-first preset
+
+Restoring biodiversity, ecosystems and natural regrowth is now the default priority.
+
+- **Ecology-led default weights.** `dfi.optimize.CONSERVATION_FIRST_WEIGHTS` sets biodiversity
+  35%, connectivity 25%, resilience 25% and carbon 15%. They are the starting values of the
+  deliberation sliders (Notebook 07, `app.py`, `StakeholderPreferences`), the weights used for
+  the CQR robustness analysis, and the fallback when stakeholder feedback leaves weights unset.
+  The previous default was 25% each.
+- **Scenario G — Conservation-First.** Notebook 05 solves it alongside Scenarios A–E (and F),
+  under the same resource caps, and maps and plots it; findings describe it as the suggested
+  starting point for deliberation, not a final decision.
+- **Habitat layer in the biodiversity objective.** `build_candidate_optimization_table(...,
+  habitat_priority_col=...)` takes a column from a supplied habitat layer (species-at-risk or
+  critical habitat, a natural-heritage system, rare ecological communities), usually
+  `local_<key>_frac` attached in Notebooks 00/01. It provides `habitat_priority_share` (default
+  50%) of the biodiversity objective, so it shapes every scenario and governance regime, and
+  `b_habitat_priority_ha_eq` reports how much known habitat each scenario restores. Notebook 05
+  exposes `HABITAT_PRIORITY_COL` and `HABITAT_PRIORITY_SHARE`.
+- **Market regimes labelled as comparisons.** `RegimeSpec.analytical_role` marks Market and
+  Regulated Market as `"comparison"` (profit-driven allocation, modelled for contrast, not
+  recommended) and the other four as `"ecology_led"`. The role appears in the comparison table
+  and summary JSON, Notebook 06 shows it, findings tag comparison leaders with "(comparison)",
+  and a new `ecology_led_consensus_count` counts agreement among the four ecology-led regimes.
+- **Fix:** locally supplied priority layers (community and habitat) are scaled by
+  `_priority_scale`, which keeps a sparse layer's signal. The old percentile scaling gave every
+  unit 0.5 when fewer than about 2% of units were covered, silently erasing the layer.
+
 ## 0.2.0 — Robustness & thesis-alignment review
 
 ### Evidence-first interpretation

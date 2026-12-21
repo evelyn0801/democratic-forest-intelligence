@@ -50,6 +50,7 @@ from dfi.governance import (
 )
 from dfi.optimize import (
     COMMUNITY_OBJECTIVE_COL,
+    CONSERVATION_FIRST_WEIGHTS,
     FEEDBACK_SCHEMA,
     OBJECTIVE_COLS,
     RESOURCE_COLUMNS,
@@ -86,10 +87,11 @@ class StakeholderPreferences:
     proposal_name: str = "Community Balanced Proposal"
     regime_id: str = "6_participatory_democratic"
     optimization_strategy: str = "weighted_preferences"  # weighted_preferences | minimax_balanced | regime_default
-    w_carbon: float = 0.25
-    w_biodiversity: float = 0.25
-    w_connectivity: float = 0.25
-    w_resilience: float = 0.25
+    # Ecology-led defaults (CONSERVATION_FIRST_WEIGHTS): change them in deliberation
+    w_carbon: float = CONSERVATION_FIRST_WEIGHTS["carbon"]
+    w_biodiversity: float = CONSERVATION_FIRST_WEIGHTS["biodiversity"]
+    w_connectivity: float = CONSERVATION_FIRST_WEIGHTS["connectivity"]
+    w_resilience: float = CONSERVATION_FIRST_WEIGHTS["resilience"]
     max_budget: float = 1_000_000.0
     max_area_ha: float = 300.0
     max_labor_days: float = 4_500.0
@@ -116,7 +118,7 @@ class StakeholderPreferences:
             raw["community"] = float(self.w_community)
         total = sum(raw.values())
         if total <= 1e-12:
-            return {k: 0.25 for k in OBJECTIVE_COLS}
+            return dict(CONSERVATION_FIRST_WEIGHTS)
         return {k: v / total for k, v in raw.items()}
 
 
