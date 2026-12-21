@@ -204,3 +204,40 @@ def test_overlap_statements_ignore_empty_footprints() -> None:
     scen = pd.DataFrame({"scenario_id": keys, "n_units": [0, 5, 6], "status": ["optimal"] * 3})
     stext = " ".join(scenario_findings(scen, sjac))
     assert "between 30% and 30%" in stext
+
+
+def test_findings_survive_null_results_from_json(tmp_path: Path) -> None:
+    """NaN is saved as JSON null: findings must say 'not testable', never crash or invent a winner."""
+    nan = float("nan")
+    write_json(
+        tmp_path / "ml_classical_benchmark.json",
+        {
+            "primary_task": "agb",
+            "leakage_audit": [{"model": "RidgeLinear", "random_r2": nan, "buffered_spatial_r2": nan}],
+            "residual_morans_test": {"morans_i": nan, "p_value_positive": nan},
+        },
+    )
+    write_json(
+        tmp_path / "ml_deep_benchmark.json",
+        {"uq_calibration": {"PyTorchMLP": {"target_coverage": 0.9, "raw_mc_dropout_coverage": nan}}},
+    )
+    write_json(
+        tmp_path / "ecology_baseline_summary.json",
+        {"total_forest_ha": 10.0, "total_interior_core_ha": None, "morans_i": [{"column": "x", "morans_i": nan}],
+         "guild_rank_correlations": {"a_vs_b": {"spearman_rho": nan}}},
+    )
+    ladder = research_ladder_findings(tmp_path)
+    text = " ".join(ladder["1. Can AI understand forests?"])
+    assert "could not be tested" in text and "best classical model" not in text
+    assert not any("Moran" in s or "agree least" in s for s in ladder["2. Can AI identify restoration opportunities?"])
+
+
+def test_market_viability_reported_even_when_no_regime_restores_land() -> None:
+    comp = pd.DataFrame({"regime_id": ["market"], "short_label": ["Market"], "n_units_selected": [0]})
+    sweep = pd.DataFrame(
+        {"short_label": ["Market", "Market"], "discount_rate": [0.08, 0.08],
+         "carbon_price_per_tco2e": [25.0, 180.0], "n_units_selected": [0, 0], "connectivity_pct_of_max": [0.0, 0.0]}
+    )
+    text = " ".join(governance_findings(comp, sweep, None))
+    assert "Restores no land under these assumptions: Market" in text
+    assert "never restores land in the tested price range" in text
