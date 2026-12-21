@@ -179,6 +179,14 @@ def scenario_findings(scenarios_df: pd.DataFrame, jaccard_df: pd.DataFrame) -> l
             f"{_fmt(100 * off.max(), 0)}% of their selected units (Jaccard): "
             + ("they choose substantially different land." if off.max() < 0.5 else "they overlap considerably.")
         )
+    if "status" in scenarios_df:
+        flagged = scenarios_df[~scenarios_df["status"].astype(str).isin(["optimal"])]
+        if len(flagged):
+            out.append(
+                "Not proven optimal (read with caution): "
+                + ", ".join(f"{r.scenario_id} ({r.status})" for r in flagged.itertuples())
+                + "."
+            )
     sc = scenarios_df.set_index("scenario_id")
     if "scenario_e_balanced" in sc.index:
         pcts = [float(sc.loc["scenario_e_balanced", f"{k}_pct_of_max"]) for k in _SCENARIO_OBJECTIVES]
@@ -212,6 +220,16 @@ def governance_findings(
     if comparison_df is None or comparison_df.empty:
         return out
     df = comparison_df.set_index("short_label")
+    if "n_units_selected" in df:
+        idle = df[pd.to_numeric(df["n_units_selected"], errors="coerce").fillna(0) <= 0]
+        if len(idle):
+            out.append(
+                f"Restores no land under these assumptions: {', '.join(map(str, idle.index))} "
+                "(excluded from the comparisons below, where zero cost and zero inequality would be misleading)."
+            )
+        df = df.drop(index=idle.index)
+        if df.empty:
+            return out
     leaders: dict[str, list[str]] = {}
     for col, higher, label in _REGIME_CRITERIA.values():
         if col not in df:
