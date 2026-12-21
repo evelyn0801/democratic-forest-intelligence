@@ -113,16 +113,30 @@ COMPUTE_REGION_ISO3: dict[str, str | None] = {
 def _start_codecarbon(country_iso3: str | None) -> Any | None:
     """Start a CodeCarbon tracker if the optional package is installed (else ``None``)."""
     try:
+        import inspect
+
         if country_iso3:
-            from codecarbon import OfflineEmissionsTracker
+            from codecarbon import OfflineEmissionsTracker as tracker_cls
 
-            tracker = OfflineEmissionsTracker(
-                country_iso_code=country_iso3, save_to_file=False, log_level="error"
-            )
+            kwargs: dict[str, Any] = {"country_iso_code": country_iso3, "log_level": "error"}
         else:
-            from codecarbon import EmissionsTracker
+            from codecarbon import EmissionsTracker as tracker_cls
 
-            tracker = EmissionsTracker(save_to_file=False, log_level="error")
+            kwargs = {"log_level": "error"}
+        # Never write emissions.csv into the user's folder. Newer CodeCarbon releases replace
+        # the deprecated ``save_to_file`` flag with ``output_methods`` (which defaults to CSV),
+        # so request logger-only output there; any stray file lands in a temp directory.
+        import tempfile
+
+        kwargs["output_dir"] = tempfile.mkdtemp(prefix="dfi_codecarbon_")
+        params = inspect.signature(tracker_cls.__init__).parameters
+        if "output_methods" in params:
+            from codecarbon import OutputMethod
+
+            kwargs["output_methods"] = [OutputMethod.LOGGER]
+        else:
+            kwargs["save_to_file"] = False
+        tracker = tracker_cls(**kwargs)
         tracker.start()
         return tracker
     except Exception:  # noqa: BLE001 - optional instrumentation must never break a run

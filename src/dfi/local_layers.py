@@ -90,7 +90,9 @@ def summarize_layer_on_units(
                 )
                 out[col] = dominant.reindex(out["unit_id"]).to_numpy()
     elif geom_types <= {"LineString"}:
-        pieces = gpd.overlay(units, layer[["geometry"]], how="intersection", keep_geom_type=True)
+        # Lines go FIRST: ``keep_geom_type`` keeps the geometry type of the left frame, so
+        # overlaying units (polygons) on lines would silently discard every line piece.
+        pieces = gpd.overlay(layer[["geometry"]], units, how="intersection", keep_geom_type=True)
         length = pieces.assign(_len=pieces.geometry.length).groupby("unit_id")["_len"].sum()
         out[f"local_{name}_m_per_ha"] = (
             length.reindex(out["unit_id"]).fillna(0.0).to_numpy() / np.maximum(area_ha, 1e-9)

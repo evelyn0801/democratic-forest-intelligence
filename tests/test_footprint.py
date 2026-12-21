@@ -133,7 +133,13 @@ def test_layer3_cost_tag_contract_reads_notebook04_and_legacy_schemas() -> None:
 def test_lifecycle_accounting_is_consistent_and_nan_safe() -> None:
     lb = _sample_leaderboard()
     broken = pd.DataFrame(
-        [{"model": "BrokenRun", "oof_r2": None, "oof_rmse": None, "total_train_sec": None}]
+        {
+            "model": ["BrokenRun"],
+            "oof_r2": [np.nan],
+            "oof_rmse": [np.nan],
+            "total_train_sec": [np.nan],
+            "total_infer_sec": [np.nan],
+        }
     )
     audit = compute_pareto_efficiency_table(pd.concat([lb, broken], ignore_index=True))
     for one_x, life in [
